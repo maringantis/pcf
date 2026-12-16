@@ -3,8 +3,10 @@ package processor
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"regexp"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mohae/deepcopy"
@@ -13,7 +15,17 @@ import (
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
+	"github.com/free5gc/pcf/pkg/factory"
 	"github.com/free5gc/util/metrics/sbi"
+)
+
+// n1n2PushMaxAttempts/n1n2PushRetryBackoff bound the immediate retry on a failed push: three
+// total attempts, 2s apart, is enough to ride out a transient HTTP/NRF-discovery hiccup without
+// looping indefinitely against an AMF or UE that is genuinely unreachable - TS 29.518 gives no
+// retry count of its own here, this is a deliberately conservative local choice.
+const (
+	n1n2PushMaxAttempts  = 3
+	n1n2PushRetryBackoff = 2 * time.Second
 )
 
 // Phase 1/2a has one static UE policy section and does not track PTI across retransmissions
@@ -114,13 +126,16 @@ func (p *Processor) HandleUpdatePostUEPoliciesPolAssoId(
 // differs from what was last delivered, pushes it to the UE asynchronously via AMF's
 // Namf_Communication N1N2 Message Transfer service rather than returning it in the HTTP
 // response - TS 24.501 Annex D models a triggered re-evaluation as an async push, not a
-// synchronous reply to the trigger report. Logs and returns on failure; does not retry here
-// (see the Phase 2b prototype note on retry/idempotency in the PR/issue discussion).
+// synchronous reply to the trigger report.
 func (p *Processor) reevaluateAndPushUEPolicy(
 	ue *pcf_context.UeContext, data *pcf_context.UeUEPolicyData, newMcc, newMnc string,
 ) {
+	pcfSelf := p.Context()
+	rsds := []pcf_context.RouteSelectionDescriptor{
+		{SNSSAI: pcfSelf.GetNtnSliceSNSSAI(), DNN: pcfSelf.GetNtnSliceDNN()},
+	}
 	newUePolicy, err := pcf_context.BuildStaticSliceSteeringURSPCommand(
-		ntnPolicyPTI, ntnPolicyUPSC, newMcc, newMnc, ntnSliceSNSSAI, ntnSliceDNN,
+		ntnPolicyPTI, ntnPolicyUPSC, newMcc, newMnc, rsds,
 	)
 	if err != nil {
 		logger.UePolicyLog.Errorf("BuildStaticSliceSteeringURSP on PLMN_CH error[%+v]", err)
@@ -138,7 +153,6 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 		return
 	}
 
-	pcfSelf := p.Context()
 	amfUri := p.Consumer().SendNFInstancesAMF(pcfSelf.NrfUri, *guami, models.Nrf_NFMgmt_ServiceName_NAMF_COMM)
 	if amfUri == "" {
 		logger.UePolicyLog.Warnf("PLMN_CH re-evaluation for supi[%s]: no AMF found for GUAMI[%+v]",
@@ -146,29 +160,52 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 		return
 	}
 
+	// failNotifUri points AMF at our own /n1n2failure callback (see api_httpcallback.go), so a
+	// later async failure (e.g. UE never responds to paging) is reported back and logged
+	// instead of silently vanishing. This is still a one-way notification, not a retry trigger:
+	// automatically re-pushing every time that callback fires would loop forever against a UE
+	// that is genuinely, persistently unreachable, so it only logs - see
+	// HandleN1N2TransferFailureNotify.
+	failNotifUri := fmt.Sprintf("%s"+factory.PcfCallbackResUriPrefix+"/n1n2failure", pcfSelf.GetIPv4Uri())
+
 	// Fire-and-forget: this HTTP handler has already committed to a 200 response to AMF's
 	// trigger report (spec models the policy push as a separate, later N1N2 transfer, not
-	// something the trigger-report response blocks on).
-	//
-	// failNotifUri is deliberately empty: PCF has no httpcallback route to receive an
-	// N1N2TransferFailureNotification yet (see internal/sbi/api_httpcallback.go - only
-	// /amfstatus exists today). Passing a URI here without a receiver would make AMF's
-	// failure callback 404 silently; omitting it means a failed/timed-out push is only
-	// visible via n1n2Err/rspData.Cause below, not reported back later. Adding that
-	// callback route is real Phase 2 scope, not done in this prototype.
-	go func() {
-		rspData, n1n2Err := p.Consumer().N1N2MessageTransfer(
-			amfUri, ue.Supi, models.Amf_Comm_N1MessageClass_UPDP, newUePolicy, "")
-		if n1n2Err != nil {
-			logger.UePolicyLog.Errorf("N1N2MessageTransfer for supi[%s] UE Policy push failed: %+v",
-				ue.Supi, n1n2Err)
+	// something the trigger-report response blocks on). Retries a bounded number of times on a
+	// synchronous failure (the immediate HTTP call to AMF failing, or AMF synchronously
+	// reporting it couldn't accept the transfer) - this is distinct from the async failure
+	// notification above, which covers failures AMF can only discover after accepting the
+	// request (e.g. paging timeout).
+	go pushN1N2WithRetry(ue.Supi, n1n2PushMaxAttempts, n1n2PushRetryBackoff,
+		func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+			return p.Consumer().N1N2MessageTransfer(
+				amfUri, ue.Supi, models.Amf_Comm_N1MessageClass_UPDP, newUePolicy, failNotifUri)
+		})
+}
+
+// pushN1N2WithRetry calls transfer up to maxAttempts times, waiting backoff between attempts,
+// stopping as soon as a call neither errors nor reports N1_MSG_NOT_TRANSFERRED. Factored out of
+// reevaluateAndPushUEPolicy's goroutine so the retry/backoff/give-up behavior is unit-testable
+// without a live Consumer/AMF.
+func pushN1N2WithRetry(
+	supi string, maxAttempts int, backoff time.Duration,
+	transfer func() (*models.Amf_Comm_N1N2MessageTransferRspData, error),
+) {
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		rspData, n1n2Err := transfer()
+		if n1n2Err == nil &&
+			(rspData == nil || rspData.Cause != models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED) {
 			return
 		}
-		if rspData != nil && rspData.Cause == models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED {
-			logger.UePolicyLog.Warnf("N1N2MessageTransfer for supi[%s] UE Policy push: %v",
-				ue.Supi, rspData.Cause)
+		logger.UePolicyLog.Warnf(
+			"N1N2MessageTransfer for supi[%s] UE Policy push attempt %d/%d failed: err[%+v] cause[%v]",
+			supi, attempt, maxAttempts, n1n2Err, rspData)
+		if attempt < maxAttempts {
+			time.Sleep(backoff)
 		}
-	}()
+	}
+	logger.UePolicyLog.Errorf(
+		"N1N2MessageTransfer for supi[%s] UE Policy push failed after %d attempts, giving up",
+		supi, maxAttempts)
 }
 
 func (p *Processor) HandlePostUEPolicies(
