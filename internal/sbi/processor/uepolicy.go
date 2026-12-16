@@ -3,7 +3,6 @@ package processor
 import (
 	"bytes"
 	"encoding/base64"
-	"fmt"
 	"net/http"
 	"regexp"
 
@@ -14,7 +13,6 @@ import (
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
-	"github.com/free5gc/pcf/pkg/factory"
 	"github.com/free5gc/util/metrics/sbi"
 )
 
@@ -151,10 +149,16 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 	// Fire-and-forget: this HTTP handler has already committed to a 200 response to AMF's
 	// trigger report (spec models the policy push as a separate, later N1N2 transfer, not
 	// something the trigger-report response blocks on).
+	//
+	// failNotifUri is deliberately empty: PCF has no httpcallback route to receive an
+	// N1N2TransferFailureNotification yet (see internal/sbi/api_httpcallback.go - only
+	// /amfstatus exists today). Passing a URI here without a receiver would make AMF's
+	// failure callback 404 silently; omitting it means a failed/timed-out push is only
+	// visible via n1n2Err/rspData.Cause below, not reported back later. Adding that
+	// callback route is real Phase 2 scope, not done in this prototype.
 	go func() {
-		failNotifUri := fmt.Sprintf("%s"+factory.PcfCallbackResUriPrefix+"/n1n2failure", pcfSelf.GetIPv4Uri())
 		rspData, n1n2Err := p.Consumer().N1N2MessageTransfer(
-			amfUri, ue.Supi, models.Amf_Comm_N1MessageClass_UPDP, newUePolicy, failNotifUri)
+			amfUri, ue.Supi, models.Amf_Comm_N1MessageClass_UPDP, newUePolicy, "")
 		if n1n2Err != nil {
 			logger.UePolicyLog.Errorf("N1N2MessageTransfer for supi[%s] UE Policy push failed: %+v",
 				ue.Supi, n1n2Err)
