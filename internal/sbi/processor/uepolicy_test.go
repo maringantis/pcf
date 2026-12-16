@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -218,3 +219,51 @@ func TestReevaluateAndPushUEPolicyUpdatesStateButSkipsPushWithoutGuami(t *testin
 	require.NotEqual(t, before, data.UePolicy, "URSP must be rebuilt for the new PLMN")
 	require.NotEmpty(t, data.UePolicy)
 }
+
+// TestPushN1N2WithRetrySucceedsFirstTry checks transfer is called exactly once when it succeeds
+// immediately - no retry, no backoff wait.
+func TestPushN1N2WithRetrySucceedsFirstTry(t *testing.T) {
+	calls := 0
+	pushN1N2WithRetry("imsi-test", 3, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+		calls++
+		return nil, nil
+	})
+	require.Equal(t, 1, calls)
+}
+
+// TestPushN1N2WithRetrySucceedsAfterTransientFailures checks it keeps retrying past both a
+// transport error and an N1_MSG_NOT_TRANSFERRED cause, then stops as soon as one succeeds.
+func TestPushN1N2WithRetrySucceedsAfterTransientFailures(t *testing.T) {
+	calls := 0
+	pushN1N2WithRetry("imsi-test", 5, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+		calls++
+		switch calls {
+		case 1:
+			return nil, assertError{}
+		case 2:
+			return &models.Amf_Comm_N1N2MessageTransferRspData{
+				Cause: models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED,
+			}, nil
+		default:
+			return &models.Amf_Comm_N1N2MessageTransferRspData{
+				Cause: models.Amf_Comm_N1N2MessageTransferCause_ATTEMPTING_TO_REACH_UE,
+			}, nil
+		}
+	})
+	require.Equal(t, 3, calls, "must stop retrying as soon as a call succeeds")
+}
+
+// TestPushN1N2WithRetryGivesUpAfterMaxAttempts checks it calls transfer exactly maxAttempts
+// times when every attempt fails, then gives up rather than retrying forever.
+func TestPushN1N2WithRetryGivesUpAfterMaxAttempts(t *testing.T) {
+	calls := 0
+	pushN1N2WithRetry("imsi-test", 3, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+		calls++
+		return nil, assertError{}
+	})
+	require.Equal(t, 3, calls, "must stop after exactly maxAttempts, not loop indefinitely")
+}
+
+type assertError struct{}
+
+func (assertError) Error() string { return "simulated transfer failure" }
