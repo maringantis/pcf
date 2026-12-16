@@ -2,11 +2,13 @@ package processor
 
 import (
 	"encoding/base64"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
 	"github.com/free5gc/openapi/models"
@@ -267,3 +269,74 @@ func TestPushN1N2WithRetryGivesUpAfterMaxAttempts(t *testing.T) {
 type assertError struct{}
 
 func (assertError) Error() string { return "simulated transfer failure" }
+
+func newUpdateTestContext() *gin.Context {
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	return ctx
+}
+
+// TestHandleUpdatePostUEPoliciesPolAssoIdSkipsPushOnGuamiMismatch checks the security-review
+// fix: polAssoId is guessable (Supi plus a counter, see NewUeUEPolicyData), so a PLMN_CH report
+// from a caller whose Guami doesn't match the one recorded at association creation must not
+// trigger a push. Consumer() is nil on the test's fakePCF, so reaching the push path would
+// panic - reaching the end of this test without panicking is itself part of what's verified.
+func TestHandleUpdatePostUEPoliciesPolAssoIdSkipsPushOnGuamiMismatch(t *testing.T) {
+	p := newTestProcessor()
+	supi := "imsi-001010000000095"
+	createReq := models.Pcf_UEPolCtrl_PolicyAssociationRequest{
+		Supi:            supi,
+		NotificationUri: "http://amf.example.com/callback",
+		ServingPlmn:     &models.PlmnIdNid{Mcc: "001", Mnc: "01"},
+		Guami:           &models.Guami{PlmnId: &models.PlmnIdNid{Mcc: "001", Mnc: "01"}, AmfId: "AAAAAA"},
+	}
+	_, locationHeader, problemDetails := p.PostUEPoliciesProcedure("", createReq)
+	require.Nil(t, problemDetails)
+	assolId := locationHeader[strings.LastIndex(locationHeader, "/")+1:]
+
+	for name, updateGuami := range map[string]*models.Guami{
+		"nil":      nil,
+		"mismatch": {PlmnId: &models.PlmnIdNid{Mcc: "002", Mnc: "02"}, AmfId: "BBBBBB"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := newUpdateTestContext()
+			updateReq := models.Pcf_UEPolCtrl_PolicyAssociationUpdateRequest{
+				Triggers: []models.Pcf_UEPolCtrl_RequestTrigger{models.Pcf_UEPolCtrl_RequestTrigger_PLMN_CH},
+				PlmnId:   &models.PlmnIdNid{Mcc: "003", Mnc: "03"},
+				Guami:    updateGuami,
+			}
+
+			p.HandleUpdatePostUEPoliciesPolAssoId(ctx, assolId, updateReq)
+		})
+	}
+}
+
+// TestHandleUpdatePostUEPoliciesPolAssoIdAttemptsPushOnGuamiMatch checks the converse: a
+// PLMN_CH report whose Guami does match the one recorded at creation is treated as legitimate
+// and does reach the push path - proven by the expected panic from the nil Consumer(), since
+// there is no live AMF/NRF to push through in this unit test.
+func TestHandleUpdatePostUEPoliciesPolAssoIdAttemptsPushOnGuamiMatch(t *testing.T) {
+	p := newTestProcessor()
+	supi := "imsi-001010000000094"
+	guami := &models.Guami{PlmnId: &models.PlmnIdNid{Mcc: "001", Mnc: "01"}, AmfId: "AAAAAA"}
+	createReq := models.Pcf_UEPolCtrl_PolicyAssociationRequest{
+		Supi:            supi,
+		NotificationUri: "http://amf.example.com/callback",
+		ServingPlmn:     &models.PlmnIdNid{Mcc: "001", Mnc: "01"},
+		Guami:           guami,
+	}
+	_, locationHeader, problemDetails := p.PostUEPoliciesProcedure("", createReq)
+	require.Nil(t, problemDetails)
+	assolId := locationHeader[strings.LastIndex(locationHeader, "/")+1:]
+
+	ctx := newUpdateTestContext()
+	updateReq := models.Pcf_UEPolCtrl_PolicyAssociationUpdateRequest{
+		Triggers: []models.Pcf_UEPolCtrl_RequestTrigger{models.Pcf_UEPolCtrl_RequestTrigger_PLMN_CH},
+		PlmnId:   &models.PlmnIdNid{Mcc: "002", Mnc: "02"},
+		Guami:    &models.Guami{PlmnId: guami.PlmnId, AmfId: guami.AmfId},
+	}
+
+	require.Panics(t, func() {
+		p.HandleUpdatePostUEPoliciesPolAssoId(ctx, assolId, updateReq)
+	}, "a matching Guami must be trusted enough to reach the push path")
+}

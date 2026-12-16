@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"reflect"
 	"regexp"
 	"time"
 
@@ -114,9 +115,27 @@ func (p *Processor) HandleUpdatePostUEPoliciesPolAssoId(
 			break
 		}
 	}
+	// Security review finding: this endpoint is reachable by any caller holding a valid NF
+	// token, not just the AMF that created this association - polAssoId is derived from Supi
+	// plus a counter (see NewUeUEPolicyData), which is guessable/enumerable, not a secret. The
+	// PLMN this handler accepts and pushes drives a real async network action, so require the
+	// caller to assert the same Guami recorded at association creation (mirroring the
+	// reflect.DeepEqual Guami comparison AM Policy already uses) before trusting a PLMN_CH
+	// report - a request whose Guami doesn't match the one on record isn't from the AMF that
+	// actually owns this UE's association, and is silently ignored rather than acted on.
 	if hasPlmnCh && req.PlmnId != nil &&
 		mccPattern.MatchString(req.PlmnId.Mcc) && mncPattern.MatchString(req.PlmnId.Mnc) {
-		p.reevaluateAndPushUEPolicy(ue, data, req.PlmnId.Mcc, req.PlmnId.Mnc)
+		ue.UEPolicyMu.Lock()
+		storedGuami := data.Guami
+		ue.UEPolicyMu.Unlock()
+
+		if req.Guami != nil && storedGuami != nil && reflect.DeepEqual(*req.Guami, *storedGuami) {
+			p.reevaluateAndPushUEPolicy(ue, data, req.PlmnId.Mcc, req.PlmnId.Mnc)
+		} else {
+			logger.UePolicyLog.Warnf(
+				"PLMN_CH trigger for polAssoId[%s] rejected: caller's Guami[%+v] does not match the "+
+					"association's recorded Guami[%+v]", polAssoId, req.Guami, storedGuami)
+		}
 	}
 
 	c.JSON(http.StatusOK, models.Pcf_UEPolCtrl_PolicyUpdate{})
