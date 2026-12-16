@@ -2,6 +2,7 @@ package processor
 
 import (
 	"encoding/base64"
+	"strings"
 	"sync"
 	"testing"
 
@@ -155,4 +156,65 @@ func TestPostUEPoliciesProcedureRejectsMalformedPlmnWithoutLeakingUeContext(t *t
 	require.NotNil(t, problemDetails)
 	_, ok := pcf_context.GetSelf().UePool.Load(supi)
 	require.False(t, ok, "malformed request must not leave a UeContext behind")
+}
+
+// TestReevaluateAndPushUEPolicyNoOpOnUnchangedPlmn checks that a PLMN_CH trigger reporting the
+// UE's already-current PLMN doesn't attempt an AMF push: Consumer() is nil on the test's fakePCF,
+// so any attempt to call through it (e.g. SendNFInstancesAMF) would panic. Reaching this test's
+// end without panicking is itself part of what's being verified.
+func TestReevaluateAndPushUEPolicyNoOpOnUnchangedPlmn(t *testing.T) {
+	p := newTestProcessor()
+	supi := "imsi-001010000000097"
+	req := models.Pcf_UEPolCtrl_PolicyAssociationRequest{
+		Supi:            supi,
+		NotificationUri: "http://amf.example.com/callback",
+		ServingPlmn:     &models.PlmnIdNid{Mcc: "001", Mnc: "01"},
+	}
+	resp, locationHeader, problemDetails := p.PostUEPoliciesProcedure("", req)
+	require.Nil(t, problemDetails)
+	assolId := locationHeader[strings.LastIndex(locationHeader, "/")+1:]
+
+	val, ok := pcf_context.GetSelf().UePool.Load(supi)
+	require.True(t, ok)
+	ue := val.(*pcf_context.UeContext)
+	data := ue.GetUeUEPolicyData(assolId)
+	require.NotNil(t, data)
+	before := append([]byte{}, data.UePolicy...)
+
+	p.reevaluateAndPushUEPolicy(ue, data, "001", "01")
+
+	require.Equal(t, before, data.UePolicy, "URSP must not change when the reported PLMN matches the current one")
+	decoded, err := base64.StdEncoding.DecodeString(resp.UePolicy)
+	require.NoError(t, err)
+	require.Equal(t, decoded, before)
+}
+
+// TestReevaluateAndPushUEPolicyUpdatesStateButSkipsPushWithoutGuami checks that a PLMN_CH
+// trigger reporting a genuinely new PLMN rebuilds and stores the new URSP, but (since this
+// association was created without a GUAMI) returns before any AMF push attempt - again relying
+// on the nil fakePCF Consumer() to panic if that invariant is violated.
+func TestReevaluateAndPushUEPolicyUpdatesStateButSkipsPushWithoutGuami(t *testing.T) {
+	p := newTestProcessor()
+	supi := "imsi-001010000000096"
+	req := models.Pcf_UEPolCtrl_PolicyAssociationRequest{
+		Supi:            supi,
+		NotificationUri: "http://amf.example.com/callback",
+		ServingPlmn:     &models.PlmnIdNid{Mcc: "001", Mnc: "01"},
+	}
+	_, locationHeader, problemDetails := p.PostUEPoliciesProcedure("", req)
+	require.Nil(t, problemDetails)
+	assolId := locationHeader[strings.LastIndex(locationHeader, "/")+1:]
+
+	val, ok := pcf_context.GetSelf().UePool.Load(supi)
+	require.True(t, ok)
+	ue := val.(*pcf_context.UeContext)
+	data := ue.GetUeUEPolicyData(assolId)
+	require.NotNil(t, data)
+	require.Nil(t, data.Guami)
+	before := append([]byte{}, data.UePolicy...)
+
+	p.reevaluateAndPushUEPolicy(ue, data, "002", "02")
+
+	require.NotEqual(t, before, data.UePolicy, "URSP must be rebuilt for the new PLMN")
+	require.NotEmpty(t, data.UePolicy)
 }
