@@ -1,7 +1,9 @@
 package processor
 
 import (
+	"bytes"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"regexp"
 
@@ -12,6 +14,7 @@ import (
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
+	"github.com/free5gc/pcf/pkg/factory"
 	"github.com/free5gc/util/metrics/sbi"
 )
 
@@ -85,15 +88,83 @@ func (p *Processor) HandleUpdatePostUEPoliciesPolAssoId(
 		return
 	}
 
-	// Phase 1 scope: no dynamic rule re-evaluation on event triggers (LOC_CH/PRA_CH) - only
-	// NotificationUri can be updated. The static URSP already delivered does not change.
 	if req.NotificationUri != "" {
 		ue.UEPolicyMu.Lock()
 		data.NotificationUri = req.NotificationUri
 		ue.UEPolicyMu.Unlock()
 	}
 
+	// Phase 2b prototype: our URSP only varies by serving PLMN (see BuildStaticSliceSteeringURSPCommand),
+	// so only PLMN_CH warrants rebuilding it. LOC_CH/PRA_CH are acknowledged with no rule change,
+	// since the static slice-steering rule carries no location-based route selection descriptor.
+	hasPlmnCh := false
+	for _, trigger := range req.Triggers {
+		if trigger == models.Pcf_UEPolCtrl_RequestTrigger_PLMN_CH {
+			hasPlmnCh = true
+			break
+		}
+	}
+	if hasPlmnCh && req.PlmnId != nil &&
+		mccPattern.MatchString(req.PlmnId.Mcc) && mncPattern.MatchString(req.PlmnId.Mnc) {
+		p.reevaluateAndPushUEPolicy(ue, data, req.PlmnId.Mcc, req.PlmnId.Mnc)
+	}
+
 	c.JSON(http.StatusOK, models.Pcf_UEPolCtrl_PolicyUpdate{})
+}
+
+// reevaluateAndPushUEPolicy rebuilds the URSP for the new serving PLMN and, if the result
+// differs from what was last delivered, pushes it to the UE asynchronously via AMF's
+// Namf_Communication N1N2 Message Transfer service rather than returning it in the HTTP
+// response - TS 24.501 Annex D models a triggered re-evaluation as an async push, not a
+// synchronous reply to the trigger report. Logs and returns on failure; does not retry here
+// (see the Phase 2b prototype note on retry/idempotency in the PR/issue discussion).
+func (p *Processor) reevaluateAndPushUEPolicy(
+	ue *pcf_context.UeContext, data *pcf_context.UeUEPolicyData, newMcc, newMnc string,
+) {
+	newUePolicy, err := pcf_context.BuildStaticSliceSteeringURSPCommand(
+		ntnPolicyPTI, ntnPolicyUPSC, newMcc, newMnc, ntnSliceSNSSAI, ntnSliceDNN,
+	)
+	if err != nil {
+		logger.UePolicyLog.Errorf("BuildStaticSliceSteeringURSP on PLMN_CH error[%+v]", err)
+		return
+	}
+
+	ue.UEPolicyMu.Lock()
+	unchanged := bytes.Equal(data.UePolicy, newUePolicy)
+	if !unchanged {
+		data.UePolicy = newUePolicy
+	}
+	guami := data.Guami
+	ue.UEPolicyMu.Unlock()
+	if unchanged || guami == nil {
+		return
+	}
+
+	pcfSelf := p.Context()
+	amfUri := p.Consumer().SendNFInstancesAMF(pcfSelf.NrfUri, *guami, models.Nrf_NFMgmt_ServiceName_NAMF_COMM)
+	if amfUri == "" {
+		logger.UePolicyLog.Warnf("PLMN_CH re-evaluation for supi[%s]: no AMF found for GUAMI[%+v]",
+			ue.Supi, *guami)
+		return
+	}
+
+	// Fire-and-forget: this HTTP handler has already committed to a 200 response to AMF's
+	// trigger report (spec models the policy push as a separate, later N1N2 transfer, not
+	// something the trigger-report response blocks on).
+	go func() {
+		failNotifUri := fmt.Sprintf("%s"+factory.PcfCallbackResUriPrefix+"/n1n2failure", pcfSelf.GetIPv4Uri())
+		rspData, n1n2Err := p.Consumer().N1N2MessageTransfer(
+			amfUri, ue.Supi, models.Amf_Comm_N1MessageClass_UPDP, newUePolicy, failNotifUri)
+		if n1n2Err != nil {
+			logger.UePolicyLog.Errorf("N1N2MessageTransfer for supi[%s] UE Policy push failed: %+v",
+				ue.Supi, n1n2Err)
+			return
+		}
+		if rspData != nil && rspData.Cause == models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED {
+			logger.UePolicyLog.Warnf("N1N2MessageTransfer for supi[%s] UE Policy push: %v",
+				ue.Supi, rspData.Cause)
+		}
+	}()
 }
 
 func (p *Processor) HandlePostUEPolicies(
