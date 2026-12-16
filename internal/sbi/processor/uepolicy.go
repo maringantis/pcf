@@ -8,7 +8,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/mohae/deepcopy"
 
-	"github.com/free5gc/nas/ie"
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/internal/logger"
@@ -16,15 +15,11 @@ import (
 	"github.com/free5gc/util/metrics/sbi"
 )
 
-// Phase 1: the slice/DNN a UE Policy steers traffic to is a fixed default, not yet configurable
-// via pcfcfg.yaml - see the "Explicitly out of scope" list in the NTN-slice-steering proposal
-// (free5gc/pcf#121). The S-NSSAI below is a placeholder, not an assigned operator slice value.
-var ntnSliceSNSSAI = ie.SNSSAI{SST: 10, SD: "000001"}
-
+// Phase 1/2a has one static UE policy section and does not track PTI across retransmissions
+// (TS 24.501 clause D.2.1 abnormal cases are out of scope), so both are fixed constants. The
+// slice/DNN steered to is configurable (pcfcfg.yaml's ntnSlice section) - see
+// pcf_context.PCFContext.GetNtnSliceSNSSAI/GetNtnSliceDNN.
 const (
-	ntnSliceDNN = "ntn-backhaul"
-	// Phase 1 has one static UE policy section and does not track PTI across retransmissions
-	// (TS 24.501 clause D.2.1 abnormal cases are out of scope), so both are fixed constants.
 	ntnPolicyUPSC = 1
 	ntnPolicyPTI  = 1
 )
@@ -149,8 +144,11 @@ func (p *Processor) PostUEPoliciesProcedure(polAssoId string,
 
 	uePolicy, assolId := ue.NewUeUEPolicyData(req)
 
+	rsds := []pcf_context.RouteSelectionDescriptor{
+		{SNSSAI: pcfSelf.GetNtnSliceSNSSAI(), DNN: pcfSelf.GetNtnSliceDNN()},
+	}
 	uePolicyBytes, err := pcf_context.BuildStaticSliceSteeringURSPCommand(
-		ntnPolicyPTI, ntnPolicyUPSC, req.ServingPlmn.Mcc, req.ServingPlmn.Mnc, ntnSliceSNSSAI, ntnSliceDNN,
+		ntnPolicyPTI, ntnPolicyUPSC, req.ServingPlmn.Mcc, req.ServingPlmn.Mnc, rsds,
 	)
 	if err != nil {
 		ue.DeleteUeUEPolicyData(assolId)
