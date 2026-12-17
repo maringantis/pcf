@@ -52,7 +52,54 @@ func (s *Server) getHttpCallBackRoutes() []Route {
 			Pattern: "/amfstatus",
 			APIFunc: s.HTTPAmfStatusChangeNotify,
 		},
+		{
+			Method:  http.MethodPost,
+			Pattern: "/n1n2failure",
+			APIFunc: s.HTTPN1N2TransferFailureNotify,
+		},
 	}
+}
+
+// n1n2_transfer_failure_notify: AMF reports here when a UE Policy push it already accepted
+// (see consumer.N1N2MessageTransfer) ultimately could not be delivered - e.g. the UE never
+// responded to paging. TS 29.518 clause 5.2.2.5.3. This only logs: PCF has no record mapping
+// the notification's resource URI back to a specific UE/association, and automatically
+// re-pushing on every such notification would retry forever against a UE that is genuinely,
+// persistently unreachable - see the comment on reevaluateAndPushUEPolicy's failNotifUri.
+func (s *Server) HTTPN1N2TransferFailureNotify(c *gin.Context) {
+	var notification models.Amf_Comm_N1N2MsgTxfrFailureNotification
+
+	requestBody, err := c.GetRawData()
+	if err != nil {
+		problemDetail := models.ProblemDetails{
+			Title:  "System failure",
+			Status: http.StatusInternalServerError,
+			Detail: err.Error(),
+			Cause:  "SYSTEM_FAILURE",
+		}
+		logger.CallbackLog.Errorf("Get Request Body error: %+v", err)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(http.StatusInternalServerError, problemDetail)
+		return
+	}
+
+	err = openapi.Deserialize(&notification, requestBody, "application/json")
+	if err != nil {
+		problemDetail := "[Request Body] " + err.Error()
+		rsp := models.ProblemDetails{
+			Title:  "Malformed request syntax",
+			Status: http.StatusBadRequest,
+			Detail: problemDetail,
+		}
+		logger.CallbackLog.Errorln(problemDetail)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, http.StatusText(int(rsp.Status)))
+		c.JSON(int(rsp.Status), rsp)
+		return
+	}
+
+	logger.CallbackLog.Warnf("N1N2 transfer failure notification: cause[%v] resourceUri[%s]",
+		notification.Cause, notification.N1n2MsgDataUri)
+	c.Status(http.StatusNoContent)
 }
 
 // amf_status_change

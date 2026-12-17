@@ -85,9 +85,19 @@ type Configuration struct {
 	ServiceList     []Service      `yaml:"serviceList,omitempty" valid:"required"`
 	Mongodb         *Mongodb       `yaml:"mongodb" valid:"required"`
 	Locality        string         `yaml:"locality,omitempty" valid:"-"`
+	NtnSlice        *NtnSlice      `yaml:"ntnSlice,omitempty" valid:"optional"`
 	// NfHeartBeatTimer is the fallback heartbeat interval in seconds, from 1 to
 	// 3600 as the NRF accepts. The interval the NRF assigns always wins.
 	NfHeartBeatTimer int32 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
+}
+
+// NtnSlice configures the S-NSSAI/DNN that Npcf_UEPolicyControl steers traffic to (see
+// free5gc/pcf#121/#122). Any field left unset falls back to the Phase 1 placeholder default -
+// see context.NtnSliceDefaultSst/Sd/Dnn.
+type NtnSlice struct {
+	Sst uint8  `yaml:"sst,omitempty" valid:"optional"`
+	Sd  string `yaml:"sd,omitempty" valid:"optional"`
+	Dnn string `yaml:"dnn,omitempty" valid:"optional"`
 }
 
 type Logger struct {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/free5gc/nas/ie"
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/oauth"
@@ -19,6 +20,16 @@ import (
 	"github.com/free5gc/util/idgenerator"
 	"github.com/free5gc/util/mongoapi"
 	"github.com/free5gc/util/serviceuri"
+)
+
+// Phase 1 placeholder defaults for the NTN/satellite-backhaul slice S-NSSAI/DNN (see
+// free5gc/pcf#121/#122) - not an assigned operator slice value. Used by
+// PCFContext.GetNtnSliceSNSSAI/GetNtnSliceDNN when pcfcfg.yaml's ntnSlice section is absent,
+// or when NewPCFUe-less tests use the zero-value PCFContext without calling Init().
+const (
+	NtnSliceDefaultSst = 10
+	NtnSliceDefaultSd  = "000001"
+	NtnSliceDefaultDnn = "ntn-backhaul"
 )
 
 type PCFContext struct {
@@ -38,6 +49,12 @@ type PCFContext struct {
 	NrfNfInstanceID string
 	DefaultUdrURI   string
 	Locality        string
+	// NTN/satellite-backhaul slice S-NSSAI/DNN for Npcf_UEPolicyControl - zero/empty means
+	// "not configured"; use GetNtnSliceSNSSAI/GetNtnSliceDNN, which fall back to the Phase 1
+	// placeholder defaults, rather than reading these fields directly.
+	NtnSliceSst uint8
+	NtnSliceSd  string
+	NtnSliceDnn string
 	// UePool          map[string]*UeContext
 	UePool sync.Map
 	// Bdt Policy related
@@ -149,6 +166,36 @@ func InitPcfContext(context *PCFContext) {
 		}
 	}
 	context.Locality = configuration.Locality
+
+	if ntnSlice := configuration.NtnSlice; ntnSlice != nil {
+		context.NtnSliceSst = ntnSlice.Sst
+		context.NtnSliceSd = ntnSlice.Sd
+		context.NtnSliceDnn = ntnSlice.Dnn
+	}
+}
+
+// GetNtnSliceSNSSAI returns the configured NTN/satellite-backhaul slice S-NSSAI, falling back
+// to NtnSliceDefaultSst/Sd for any field pcfcfg.yaml's ntnSlice section leaves unset (or if
+// Init was never called, e.g. in unit tests using the zero-value PCFContext directly).
+func (c *PCFContext) GetNtnSliceSNSSAI() ie.SNSSAI {
+	sst := c.NtnSliceSst
+	if sst == 0 {
+		sst = NtnSliceDefaultSst
+	}
+	sd := c.NtnSliceSd
+	if sd == "" {
+		sd = NtnSliceDefaultSd
+	}
+	return ie.SNSSAI{SST: sst, SD: sd}
+}
+
+// GetNtnSliceDNN returns the configured NTN/satellite-backhaul slice DNN, falling back to
+// NtnSliceDefaultDnn if pcfcfg.yaml's ntnSlice section leaves it unset.
+func (c *PCFContext) GetNtnSliceDNN() string {
+	if c.NtnSliceDnn != "" {
+		return c.NtnSliceDnn
+	}
+	return NtnSliceDefaultDnn
 }
 
 func Init() {

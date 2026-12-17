@@ -14,8 +14,9 @@ const tdComponentMatchAll = 0x01
 
 // TS 24.526 clause 5.2: route selection descriptor component type identifiers.
 const (
-	rsdComponentSNSSAI = 0x02
-	rsdComponentDNN    = 0x04
+	rsdComponentSNSSAI              = 0x02
+	rsdComponentDNN                 = 0x04
+	rsdComponentPreferredAccessType = 0x10
 )
 
 // TS 24.501 Table D.6.2.1: UE policy part type.
@@ -27,13 +28,23 @@ func appendLV16(b []byte, contents []byte) []byte {
 	return append(b, contents...)
 }
 
-// buildURSPRule builds one URSP rule (TS 24.526 clause 5.2, figures 5.2.2-5.2.4): a match-all
-// traffic descriptor and a single route selection descriptor naming snssai/dnn. Phase 1 scope:
-// one static rule, no additional indications, no location criteria or time window.
-func buildURSPRule(precedence uint8, snssai ie.SNSSAI, dnn string) ([]byte, error) {
-	trafficDescriptor := []byte{tdComponentMatchAll}
+// RouteSelectionDescriptor is one route selection descriptor within a URSP rule (TS 24.526
+// clause 5.2, Figure 5.2.4): its own precedence plus the S-NSSAI/DNN it steers matching
+// traffic to, and an optional preferred access type.
+type RouteSelectionDescriptor struct {
+	Precedence uint8
+	SNSSAI     ie.SNSSAI
+	DNN        string
+	// PreferredAccessType is the TS 24.501 clause 9.11.2.1A access type IE value (1 = 3GPP
+	// access, 2 = non-3GPP access) for the optional "preferred access type" RSD component.
+	// Zero omits the component entirely - 0 is not a valid access type IE value.
+	PreferredAccessType uint8
+}
 
-	snssaiRaw, err := snssai.MarshalBinary() // SST(+SD); no mapped HPLMN fields, excluded by TS 24.526 5.2
+// buildRouteSelectionDescriptor builds one route selection descriptor (Figure 5.2.4): length,
+// precedence, length of contents, contents.
+func buildRouteSelectionDescriptor(rsd RouteSelectionDescriptor) ([]byte, error) {
+	snssaiRaw, err := rsd.SNSSAI.MarshalBinary() // SST(+SD); no mapped HPLMN fields, excluded by TS 24.526 5.2
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +52,7 @@ func buildURSPRule(precedence uint8, snssai ie.SNSSAI, dnn string) ([]byte, erro
 	// S-NSSAI value field that the route selection component (below) wraps again.
 	snssaiValue := append([]byte{byte(len(snssaiRaw))}, snssaiRaw...)
 
-	dnnRaw, err := (&ie.DNN{Value: dnn}).MarshalBinary()
+	dnnRaw, err := (&ie.DNN{Value: rsd.DNN}).MarshalBinary()
 	if err != nil {
 		return nil, err
 	}
@@ -52,34 +63,62 @@ func buildURSPRule(precedence uint8, snssai ie.SNSSAI, dnn string) ([]byte, erro
 	rsdContents = append(rsdContents, rsdComponentDNN, byte(len(dnnRaw)))
 	rsdContents = append(rsdContents, dnnRaw...)
 
+	if rsd.PreferredAccessType != 0 {
+		accessTypeRaw, err := (&ie.AccessType{Value: rsd.PreferredAccessType}).MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		rsdContents = append(rsdContents, rsdComponentPreferredAccessType, byte(len(accessTypeRaw)))
+		rsdContents = append(rsdContents, accessTypeRaw...)
+	}
+
 	// route selection descriptor (Figure 5.2.4): length, precedence, length of contents, contents
-	var rsd []byte
-	rsd = binary.BigEndian.AppendUint16(rsd, uint16(1+2+len(rsdContents)))
-	rsd = append(rsd, 0) // precedence value of route selection descriptor
-	rsd = appendLV16(rsd, rsdContents)
+	var out []byte
+	out = binary.BigEndian.AppendUint16(out, uint16(1+2+len(rsdContents)))
+	out = append(out, rsd.Precedence)
+	out = appendLV16(out, rsdContents)
+	return out, nil
+}
+
+// buildURSPRule builds one URSP rule (TS 24.526 clause 5.2, figures 5.2.2-5.2.4): a match-all
+// traffic descriptor and one or more route selection descriptors. Figure 5.2.3 shows the route
+// selection descriptor list as a plain concatenation of complete RSDs - no extra wrapper beyond
+// the list's own length field. Phase 1/2a scope: no additional indications octet, no location
+// criteria or time window.
+func buildURSPRule(precedence uint8, rsds []RouteSelectionDescriptor) ([]byte, error) {
+	trafficDescriptor := []byte{tdComponentMatchAll}
+
+	var rsdList []byte
+	for _, rsd := range rsds {
+		encoded, err := buildRouteSelectionDescriptor(rsd)
+		if err != nil {
+			return nil, err
+		}
+		rsdList = append(rsdList, encoded...)
+	}
 
 	// URSP rule (Figure 5.2.2): length, precedence, length of TD, TD, length of RSD list, RSD list
 	tdLen := len(trafficDescriptor)
-	rsdListLen := len(rsd) // the one route selection descriptor is the whole list, Phase 1 scope
 	var rule []byte
-	rule = binary.BigEndian.AppendUint16(rule, uint16(1+2+tdLen+2+rsdListLen))
+	rule = binary.BigEndian.AppendUint16(rule, uint16(1+2+tdLen+2+len(rsdList)))
 	rule = append(rule, precedence)
 	rule = appendLV16(rule, trafficDescriptor)
-	rule = appendLV16(rule, rsd)
+	rule = appendLV16(rule, rsdList)
 	return rule, nil
 }
 
 // BuildStaticSliceSteeringURSPCommand builds a MANAGE UE POLICY COMMAND message (TS 24.501
-// Annex D.5.1) carrying one URSP rule that steers all traffic (match-all) to snssai/dnn via a
-// single UE policy section identified by upsc, for the PLMN given by plmnMCC/plmnMNC.
+// Annex D.5.1) carrying one URSP rule that steers all traffic (match-all) via the given route
+// selection descriptors, via a single UE policy section identified by upsc, for the PLMN given
+// by plmnMCC/plmnMNC.
 //
-// Phase 1 scope only: one static rule, one PLMN, one UPSC, no dynamic per-subscriber rule
+// Phase 1/2a scope only: one static rule, one PLMN, one UPSC, no dynamic per-subscriber rule
 // generation, and no MANAGE UE POLICY COMMAND REJECT handling - pti is a fixed value, not
 // tracked for retransmission (TS 24.501 clause D.2.1 abnormal cases are out of scope).
 func BuildStaticSliceSteeringURSPCommand(
-	pti uint8, upsc uint16, plmnMCC, plmnMNC string, snssai ie.SNSSAI, dnn string,
+	pti uint8, upsc uint16, plmnMCC, plmnMNC string, rsds []RouteSelectionDescriptor,
 ) ([]byte, error) {
-	rule, err := buildURSPRule(0, snssai, dnn)
+	rule, err := buildURSPRule(0, rsds)
 	if err != nil {
 		return nil, err
 	}
