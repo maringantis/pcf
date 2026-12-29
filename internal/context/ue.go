@@ -161,6 +161,9 @@ type UeUEPolicyData struct {
 	RatType         models.RatType
 	// the encoded TS 24.526 UE Policy container delivered to the UE
 	UePolicy []byte
+	// DeliveredUePolicy is the last container the UE is known to have received: the one returned
+	// by Create, then each push AMF accepted. UePolicy is restored from it when a push fails.
+	DeliveredUePolicy []byte
 	// Generation increments each time a changed URSP is computed (see reevaluateAndPushUEPolicy),
 	// guarded by UEPolicyMu like UePolicy itself, so a delivery attempt delayed by retry/backoff
 	// can detect it has been superseded by a later re-evaluation before delivering stale data.
@@ -220,15 +223,24 @@ func (ue *UeContext) UeUEPolicyCurrent(assolId string, gen uint64) bool {
 	return ok && data.Generation == gen
 }
 
-// UeUEPolicyRevert restores prev as the stored policy when a push of generation gen has failed,
-// so the stored policy keeps matching what the UE last received and a repeated trigger report
-// is not skipped as "unchanged". It does nothing if the association was deleted or a newer
-// re-evaluation has superseded gen.
-func (ue *UeContext) UeUEPolicyRevert(assolId string, gen uint64, prev []byte) {
+// UeUEPolicyDelivered records policy as the last container delivered to the UE. It applies even
+// if a newer re-evaluation has since superseded the push, because the UE did receive it.
+func (ue *UeContext) UeUEPolicyDelivered(assolId string, policy []byte) {
+	ue.UEPolicyMu.Lock()
+	defer ue.UEPolicyMu.Unlock()
+	if data, ok := ue.UEPolicyData[assolId]; ok {
+		data.DeliveredUePolicy = policy
+	}
+}
+
+// UeUEPolicyRevert restores the last delivered policy as the stored one when a push of
+// generation gen has failed, so a repeated trigger report is not skipped as "unchanged". It does
+// nothing if the association was deleted or a newer re-evaluation has superseded gen.
+func (ue *UeContext) UeUEPolicyRevert(assolId string, gen uint64) {
 	ue.UEPolicyMu.Lock()
 	defer ue.UEPolicyMu.Unlock()
 	if data, ok := ue.UEPolicyData[assolId]; ok && data.Generation == gen {
-		data.UePolicy = prev
+		data.UePolicy = data.DeliveredUePolicy
 	}
 }
 

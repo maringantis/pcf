@@ -161,8 +161,7 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 	}
 
 	ue.UEPolicyMu.Lock()
-	prevUePolicy := data.UePolicy
-	unchanged := bytes.Equal(prevUePolicy, newUePolicy)
+	unchanged := bytes.Equal(data.UePolicy, newUePolicy)
 	if !unchanged {
 		data.UePolicy = newUePolicy
 		data.Generation++
@@ -178,7 +177,7 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 	if amfUri == "" {
 		logger.UePolicyLog.Warnf("PLMN_CH re-evaluation for supi[%s]: no AMF found for GUAMI[%+v]",
 			ue.Supi, *guami)
-		ue.UeUEPolicyRevert(data.PolAssoId, generation, prevUePolicy)
+		ue.UeUEPolicyRevert(data.PolAssoId, generation)
 		return
 	}
 
@@ -203,8 +202,10 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 				return p.Consumer().N1N2MessageTransfer(
 					amfUri, ue.Supi, models.Amf_Comm_N1MessageClass_UPDP, newUePolicy, failNotifUri)
 			})
-		if !delivered {
-			ue.UeUEPolicyRevert(data.PolAssoId, generation, prevUePolicy)
+		if delivered {
+			ue.UeUEPolicyDelivered(data.PolAssoId, newUePolicy)
+		} else {
+			ue.UeUEPolicyRevert(data.PolAssoId, generation)
 		}
 	}()
 }
@@ -319,6 +320,7 @@ func (p *Processor) PostUEPoliciesProcedure(polAssoId string,
 		return nil, "", &problemDetail
 	}
 	uePolicy.UePolicy = uePolicyBytes
+	uePolicy.DeliveredUePolicy = uePolicyBytes
 
 	response := &models.Pcf_UEPolCtrl_PolicyAssociation{
 		Request:  deepcopy.Copy(&req).(*models.Pcf_UEPolCtrl_PolicyAssociationRequest),

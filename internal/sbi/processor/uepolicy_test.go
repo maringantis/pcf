@@ -329,29 +329,38 @@ func TestPushN1N2WithRetryAbandonsOnSupersededGeneration(t *testing.T) {
 	require.Equal(t, 1, calls, "must not retry once a newer re-evaluation has superseded this generation")
 }
 
-// TestUeUEPolicyRevert checks a failed push restores the previously delivered policy, so a
-// repeated trigger report is not skipped as unchanged, and that a deleted or superseded
-// association is left alone.
+// TestUeUEPolicyRevert checks a failed push restores the last delivered policy (not an
+// undelivered intermediate one), so a repeated trigger report is not skipped as unchanged,
+// and that a deleted or superseded association is left alone.
 func TestUeUEPolicyRevert(t *testing.T) {
 	ue, assolId := newTestUeWithPolicyAssoc(t, "imsi-001010000000088")
 	data := ue.GetUeUEPolicyData(assolId)
 	require.NotNil(t, data)
-	prev := data.UePolicy
+	delivered := data.DeliveredUePolicy
+	require.NotEmpty(t, delivered, "Create must record its response as delivered")
 
+	// two overlapping re-evaluations: generation 1 never gets delivered, generation 2 fails
 	ue.UEPolicyMu.Lock()
-	data.UePolicy = []byte{0xAA}
+	data.UePolicy = []byte{0xA1}
+	data.Generation++
+	data.UePolicy = []byte{0xA2}
 	data.Generation++
 	gen := data.Generation
 	ue.UEPolicyMu.Unlock()
 
-	ue.UeUEPolicyRevert(assolId, gen-1, []byte{0xBB})
-	require.Equal(t, []byte{0xAA}, ue.GetUeUEPolicyData(assolId).UePolicy, "superseded generation: no-op")
+	ue.UeUEPolicyRevert(assolId, gen-1)
+	require.Equal(t, []byte{0xA2}, ue.GetUeUEPolicyData(assolId).UePolicy, "superseded generation: no-op")
 
-	ue.UeUEPolicyRevert(assolId, gen, prev)
-	require.Equal(t, prev, ue.GetUeUEPolicyData(assolId).UePolicy)
+	ue.UeUEPolicyRevert(assolId, gen)
+	require.Equal(t, delivered, ue.GetUeUEPolicyData(assolId).UePolicy)
+
+	ue.UeUEPolicyDelivered(assolId, []byte{0xA3})
+	ue.UeUEPolicyRevert(assolId, gen)
+	require.Equal(t, []byte{0xA3}, ue.GetUeUEPolicyData(assolId).UePolicy, "a later delivery becomes the restore point")
 
 	ue.DeleteUeUEPolicyData(assolId)
-	ue.UeUEPolicyRevert(assolId, gen, prev) // must not panic or recreate the entry
+	ue.UeUEPolicyRevert(assolId, gen) // must not panic or recreate the entry
+	ue.UeUEPolicyDelivered(assolId, []byte{0xA4})
 	require.Nil(t, ue.GetUeUEPolicyData(assolId))
 }
 
