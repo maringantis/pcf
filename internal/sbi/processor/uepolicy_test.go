@@ -246,10 +246,12 @@ func newTestUeWithPolicyAssoc(t *testing.T, supi string) (*pcf_context.UeContext
 func TestPushN1N2WithRetrySucceedsFirstTry(t *testing.T) {
 	ue, assolId := newTestUeWithPolicyAssoc(t, "imsi-001010000000093")
 	calls := 0
-	pushN1N2WithRetry(ue, assolId, 0, 3, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
-		calls++
-		return nil, nil
-	})
+	ok := pushN1N2WithRetry(ue, assolId, 0, 3, time.Millisecond,
+		func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+			calls++
+			return nil, nil
+		})
+	require.True(t, ok)
 	require.Equal(t, 1, calls)
 }
 
@@ -281,10 +283,12 @@ func TestPushN1N2WithRetrySucceedsAfterTransientFailures(t *testing.T) {
 func TestPushN1N2WithRetryGivesUpAfterMaxAttempts(t *testing.T) {
 	ue, assolId := newTestUeWithPolicyAssoc(t, "imsi-001010000000091")
 	calls := 0
-	pushN1N2WithRetry(ue, assolId, 0, 3, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
-		calls++
-		return nil, assertError{}
-	})
+	ok := pushN1N2WithRetry(ue, assolId, 0, 3, time.Millisecond,
+		func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+			calls++
+			return nil, assertError{}
+		})
+	require.False(t, ok)
 	require.Equal(t, 3, calls, "must stop after exactly maxAttempts, not loop indefinitely")
 }
 
@@ -323,6 +327,47 @@ func TestPushN1N2WithRetryAbandonsOnSupersededGeneration(t *testing.T) {
 			return nil, assertError{}
 		})
 	require.Equal(t, 1, calls, "must not retry once a newer re-evaluation has superseded this generation")
+}
+
+// TestUeUEPolicyRevert checks a failed push restores the previously delivered policy, so a
+// repeated trigger report is not skipped as unchanged, and that a deleted or superseded
+// association is left alone.
+func TestUeUEPolicyRevert(t *testing.T) {
+	ue, assolId := newTestUeWithPolicyAssoc(t, "imsi-001010000000088")
+	data := ue.GetUeUEPolicyData(assolId)
+	require.NotNil(t, data)
+	prev := data.UePolicy
+
+	ue.UEPolicyMu.Lock()
+	data.UePolicy = []byte{0xAA}
+	data.Generation++
+	gen := data.Generation
+	ue.UEPolicyMu.Unlock()
+
+	ue.UeUEPolicyRevert(assolId, gen-1, []byte{0xBB})
+	require.Equal(t, []byte{0xAA}, ue.GetUeUEPolicyData(assolId).UePolicy, "superseded generation: no-op")
+
+	ue.UeUEPolicyRevert(assolId, gen, prev)
+	require.Equal(t, prev, ue.GetUeUEPolicyData(assolId).UePolicy)
+
+	ue.DeleteUeUEPolicyData(assolId)
+	ue.UeUEPolicyRevert(assolId, gen, prev) // must not panic or recreate the entry
+	require.Nil(t, ue.GetUeUEPolicyData(assolId))
+}
+
+func TestPostUEPoliciesProcedureRejectsNonIMSISupi(t *testing.T) {
+	p := newTestProcessor()
+	badSupis := []string{"imsi-001/../x", "imsi-0010?x=1", "imsi-", "imsi-1234567890123456", "imsi-00101000000000a"}
+	for _, supi := range badSupis {
+		resp, _, problem := p.PostUEPoliciesProcedure("", models.Pcf_UEPolCtrl_PolicyAssociationRequest{
+			Supi:        supi,
+			ServingPlmn: &models.PlmnIdNid{Mcc: "001", Mnc: "01"},
+		})
+		require.Nil(t, resp, supi)
+		require.NotNil(t, problem, supi)
+		_, loaded := pcf_context.GetSelf().UePool.Load(supi)
+		require.False(t, loaded, "no UE state may be created for %q", supi)
+	}
 }
 
 type assertError struct{}

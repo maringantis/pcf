@@ -220,6 +220,18 @@ func (ue *UeContext) UeUEPolicyCurrent(assolId string, gen uint64) bool {
 	return ok && data.Generation == gen
 }
 
+// UeUEPolicyRevert restores prev as the stored policy when a push of generation gen has failed,
+// so the stored policy keeps matching what the UE last received and a repeated trigger report
+// is not skipped as "unchanged". It does nothing if the association was deleted or a newer
+// re-evaluation has superseded gen.
+func (ue *UeContext) UeUEPolicyRevert(assolId string, gen uint64, prev []byte) {
+	ue.UEPolicyMu.Lock()
+	defer ue.UEPolicyMu.Unlock()
+	if data, ok := ue.UEPolicyData[assolId]; ok && data.Generation == gen {
+		data.UePolicy = prev
+	}
+}
+
 // returns UeSmPolicyData and insert related info to Ue with smPolId
 func (ue *UeContext) NewUeSmPolicyData(
 	key string, request models.Pcf_SMPolCtrl_SmPolicyContextData, smData *models.Udr_DR_SmPolicyData,

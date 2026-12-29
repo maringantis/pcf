@@ -161,7 +161,8 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 	}
 
 	ue.UEPolicyMu.Lock()
-	unchanged := bytes.Equal(data.UePolicy, newUePolicy)
+	prevUePolicy := data.UePolicy
+	unchanged := bytes.Equal(prevUePolicy, newUePolicy)
 	if !unchanged {
 		data.UePolicy = newUePolicy
 		data.Generation++
@@ -177,6 +178,7 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 	if amfUri == "" {
 		logger.UePolicyLog.Warnf("PLMN_CH re-evaluation for supi[%s]: no AMF found for GUAMI[%+v]",
 			ue.Supi, *guami)
+		ue.UeUEPolicyRevert(data.PolAssoId, generation, prevUePolicy)
 		return
 	}
 
@@ -195,11 +197,16 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 	// reporting it couldn't accept the transfer) - this is distinct from the async failure
 	// notification above, which covers failures AMF can only discover after accepting the
 	// request (e.g. paging timeout).
-	go pushN1N2WithRetry(ue, data.PolAssoId, generation, n1n2PushMaxAttempts, n1n2PushRetryBackoff,
-		func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
-			return p.Consumer().N1N2MessageTransfer(
-				amfUri, ue.Supi, models.Amf_Comm_N1MessageClass_UPDP, newUePolicy, failNotifUri)
-		})
+	go func() {
+		delivered := pushN1N2WithRetry(ue, data.PolAssoId, generation, n1n2PushMaxAttempts, n1n2PushRetryBackoff,
+			func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+				return p.Consumer().N1N2MessageTransfer(
+					amfUri, ue.Supi, models.Amf_Comm_N1MessageClass_UPDP, newUePolicy, failNotifUri)
+			})
+		if !delivered {
+			ue.UeUEPolicyRevert(data.PolAssoId, generation, prevUePolicy)
+		}
+	}()
 }
 
 // pushN1N2WithRetry calls transfer up to maxAttempts times, waiting backoff between attempts,
@@ -207,23 +214,24 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 // reevaluateAndPushUEPolicy's goroutine so the retry/backoff/give-up behavior is unit-testable
 // without a live Consumer/AMF. Before each attempt it checks that polAssoId is still at
 // generation, abandoning a delayed retry that a deletion or newer re-evaluation has superseded.
+// It reports whether the transfer was accepted.
 func pushN1N2WithRetry(
 	ue *pcf_context.UeContext, polAssoId string, generation uint64,
 	maxAttempts int, backoff time.Duration,
 	transfer func() (*models.Amf_Comm_N1N2MessageTransferRspData, error),
-) {
+) bool {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if !ue.UeUEPolicyCurrent(polAssoId, generation) {
 			logger.UePolicyLog.Infof(
 				"N1N2MessageTransfer for polAssoId[%s] abandoned before attempt %d/%d: "+
 					"association deleted or superseded by a newer re-evaluation",
 				polAssoId, attempt, maxAttempts)
-			return
+			return false
 		}
 		rspData, n1n2Err := transfer()
 		if n1n2Err == nil &&
 			(rspData == nil || rspData.Cause != models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED) {
-			return
+			return true
 		}
 		logger.UePolicyLog.Warnf(
 			"N1N2MessageTransfer for supi[%s] UE Policy push attempt %d/%d failed: err[%+v] cause[%v]",
@@ -235,6 +243,7 @@ func pushN1N2WithRetry(
 	logger.UePolicyLog.Errorf(
 		"N1N2MessageTransfer for supi[%s] UE Policy push failed after %d attempts, giving up",
 		ue.Supi, maxAttempts)
+	return false
 }
 
 func (p *Processor) HandlePostUEPolicies(
@@ -259,6 +268,10 @@ func (p *Processor) HandlePostUEPolicies(
 var mccPattern = regexp.MustCompile(`^\d{3}$`)
 var mncPattern = regexp.MustCompile(`^\d{2,3}$`)
 
+// supiPattern restricts the SUPI to an IMSI because it is used as a path segment in the N1N2
+// transfer URL sent to AMF, where the OpenAPI client does not escape it.
+var supiPattern = regexp.MustCompile(`^imsi-\d{5,15}$`)
+
 func (p *Processor) PostUEPoliciesProcedure(polAssoId string,
 	req models.Pcf_UEPolCtrl_PolicyAssociationRequest,
 ) (*models.Pcf_UEPolCtrl_PolicyAssociation, string, *models.ProblemDetails) {
@@ -269,6 +282,10 @@ func (p *Processor) PostUEPoliciesProcedure(polAssoId string,
 	if req.ServingPlmn == nil ||
 		!mccPattern.MatchString(req.ServingPlmn.Mcc) || !mncPattern.MatchString(req.ServingPlmn.Mnc) {
 		problemDetail := util.GetProblemDetail("Missing Mandatory IE", util.ERROR_REQUEST_PARAMETERS)
+		return nil, "", &problemDetail
+	}
+	if !supiPattern.MatchString(req.Supi) {
+		problemDetail := util.GetProblemDetail("Supi Format Error", util.ERROR_REQUEST_PARAMETERS)
 		return nil, "", &problemDetail
 	}
 
