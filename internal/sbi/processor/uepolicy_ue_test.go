@@ -119,7 +119,8 @@ func TestUEReceivesStaticURSPAndSelectsNTNSlice(t *testing.T) {
 	t.Logf("container (%d bytes): %x", len(msg), msg)
 	t.Logf("UE route selection: SST=%d SD=%x DNN=%q", got.sst, got.sd, got.dnn)
 
-	require.Equal(t, byte(ntnSliceSNSSAI.SST), got.sst)
+	want := p.Context().GetNtnSliceSNSSAI()
+	require.Equal(t, byte(want.SST), got.sst)
 	require.Equal(t, []byte{0x00, 0x00, 0x01}, got.sd)
-	require.Equal(t, ntnSliceDNN, got.dnn)
+	require.Equal(t, p.Context().GetNtnSliceDNN(), got.dnn)
 }

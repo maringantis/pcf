@@ -161,6 +161,13 @@ type UeUEPolicyData struct {
 	RatType         models.RatType
 	// the encoded TS 24.526 UE Policy container delivered to the UE
 	UePolicy []byte
+	// DeliveredUePolicy is the last container the UE is known to have received: the one returned
+	// by Create, then each push AMF accepted. UePolicy is restored from it when a push fails.
+	DeliveredUePolicy []byte
+	// Generation increments each time a changed URSP is computed (see reevaluateAndPushUEPolicy),
+	// guarded by UEPolicyMu like UePolicy itself, so a delivery attempt delayed by retry/backoff
+	// can detect it has been superseded by a later re-evaluation before delivering stale data.
+	Generation uint64
 	// Corresponding UE
 	PcfUe *UeContext
 }
@@ -203,6 +210,38 @@ func (ue *UeContext) DeleteUeUEPolicyData(assolId string) {
 	ue.UEPolicyMu.Lock()
 	defer ue.UEPolicyMu.Unlock()
 	delete(ue.UEPolicyData, assolId)
+}
+
+// UeUEPolicyCurrent reports whether assolId still exists and is still at generation gen, i.e.
+// whether a pending delivery computed at that generation should still proceed rather than
+// deliver a policy superseded by a later re-evaluation, or one whose association was deleted
+// (e.g. by deregistration) while the delivery was retrying.
+func (ue *UeContext) UeUEPolicyCurrent(assolId string, gen uint64) bool {
+	ue.UEPolicyMu.Lock()
+	defer ue.UEPolicyMu.Unlock()
+	data, ok := ue.UEPolicyData[assolId]
+	return ok && data.Generation == gen
+}
+
+// UeUEPolicyDelivered records policy as the last container delivered to the UE. It applies even
+// if a newer re-evaluation has since superseded the push, because the UE did receive it.
+func (ue *UeContext) UeUEPolicyDelivered(assolId string, policy []byte) {
+	ue.UEPolicyMu.Lock()
+	defer ue.UEPolicyMu.Unlock()
+	if data, ok := ue.UEPolicyData[assolId]; ok {
+		data.DeliveredUePolicy = policy
+	}
+}
+
+// UeUEPolicyRevert restores the last delivered policy as the stored one when a push of
+// generation gen has failed, so a repeated trigger report is not skipped as "unchanged". It does
+// nothing if the association was deleted or a newer re-evaluation has superseded gen.
+func (ue *UeContext) UeUEPolicyRevert(assolId string, gen uint64) {
+	ue.UEPolicyMu.Lock()
+	defer ue.UEPolicyMu.Unlock()
+	if data, ok := ue.UEPolicyData[assolId]; ok && data.Generation == gen {
+		data.UePolicy = data.DeliveredUePolicy
+	}
 }
 
 // returns UeSmPolicyData and insert related info to Ue with smPolId
