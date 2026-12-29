@@ -161,6 +161,10 @@ type UeUEPolicyData struct {
 	RatType         models.RatType
 	// the encoded TS 24.526 UE Policy container delivered to the UE
 	UePolicy []byte
+	// Generation increments each time a changed URSP is computed (see reevaluateAndPushUEPolicy),
+	// guarded by UEPolicyMu like UePolicy itself, so a delivery attempt delayed by retry/backoff
+	// can detect it has been superseded by a later re-evaluation before delivering stale data.
+	Generation uint64
 	// Corresponding UE
 	PcfUe *UeContext
 }
@@ -203,6 +207,17 @@ func (ue *UeContext) DeleteUeUEPolicyData(assolId string) {
 	ue.UEPolicyMu.Lock()
 	defer ue.UEPolicyMu.Unlock()
 	delete(ue.UEPolicyData, assolId)
+}
+
+// UeUEPolicyCurrent reports whether assolId still exists and is still at generation gen, i.e.
+// whether a pending delivery computed at that generation should still proceed rather than
+// deliver a policy superseded by a later re-evaluation, or one whose association was deleted
+// (e.g. by deregistration) while the delivery was retrying.
+func (ue *UeContext) UeUEPolicyCurrent(assolId string, gen uint64) bool {
+	ue.UEPolicyMu.Lock()
+	defer ue.UEPolicyMu.Unlock()
+	data, ok := ue.UEPolicyData[assolId]
+	return ok && data.Generation == gen
 }
 
 // returns UeSmPolicyData and insert related info to Ue with smPolId

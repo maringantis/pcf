@@ -115,14 +115,13 @@ func (p *Processor) HandleUpdatePostUEPoliciesPolAssoId(
 			break
 		}
 	}
-	// Security review finding: this endpoint is reachable by any caller holding a valid NF
-	// token, not just the AMF that created this association - polAssoId is derived from Supi
-	// plus a counter (see NewUeUEPolicyData), which is guessable/enumerable, not a secret. The
-	// PLMN this handler accepts and pushes drives a real async network action, so require the
-	// caller to assert the same Guami recorded at association creation (mirroring the
-	// reflect.DeepEqual Guami comparison AM Policy already uses) before trusting a PLMN_CH
-	// report - a request whose Guami doesn't match the one on record isn't from the AMF that
-	// actually owns this UE's association, and is silently ignored rather than acted on.
+	// Security review finding: polAssoId is derived from Supi plus a counter (see
+	// NewUeUEPolicyData), guessable/enumerable, not a secret, so this requires the caller to
+	// also assert the Guami recorded at creation (mirroring AM Policy's reflect.DeepEqual
+	// check) before acting on a PLMN_CH report. This is a body-field match, not an identity
+	// check against NRF/the access token subject - it stops a caller that doesn't know the
+	// Guami, not one that has also guessed or copied it; a request that doesn't match is
+	// silently ignored rather than acted on.
 	if hasPlmnCh && req.PlmnId != nil &&
 		mccPattern.MatchString(req.PlmnId.Mcc) && mncPattern.MatchString(req.PlmnId.Mnc) {
 		ue.UEPolicyMu.Lock()
@@ -165,7 +164,9 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 	unchanged := bytes.Equal(data.UePolicy, newUePolicy)
 	if !unchanged {
 		data.UePolicy = newUePolicy
+		data.Generation++
 	}
+	generation := data.Generation
 	guami := data.Guami
 	ue.UEPolicyMu.Unlock()
 	if unchanged || guami == nil {
@@ -194,7 +195,7 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 	// reporting it couldn't accept the transfer) - this is distinct from the async failure
 	// notification above, which covers failures AMF can only discover after accepting the
 	// request (e.g. paging timeout).
-	go pushN1N2WithRetry(ue.Supi, n1n2PushMaxAttempts, n1n2PushRetryBackoff,
+	go pushN1N2WithRetry(ue, data.PolAssoId, generation, n1n2PushMaxAttempts, n1n2PushRetryBackoff,
 		func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
 			return p.Consumer().N1N2MessageTransfer(
 				amfUri, ue.Supi, models.Amf_Comm_N1MessageClass_UPDP, newUePolicy, failNotifUri)
@@ -204,12 +205,21 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 // pushN1N2WithRetry calls transfer up to maxAttempts times, waiting backoff between attempts,
 // stopping as soon as a call neither errors nor reports N1_MSG_NOT_TRANSFERRED. Factored out of
 // reevaluateAndPushUEPolicy's goroutine so the retry/backoff/give-up behavior is unit-testable
-// without a live Consumer/AMF.
+// without a live Consumer/AMF. Before each attempt it checks that polAssoId is still at
+// generation, abandoning a delayed retry that a deletion or newer re-evaluation has superseded.
 func pushN1N2WithRetry(
-	supi string, maxAttempts int, backoff time.Duration,
+	ue *pcf_context.UeContext, polAssoId string, generation uint64,
+	maxAttempts int, backoff time.Duration,
 	transfer func() (*models.Amf_Comm_N1N2MessageTransferRspData, error),
 ) {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if !ue.UeUEPolicyCurrent(polAssoId, generation) {
+			logger.UePolicyLog.Infof(
+				"N1N2MessageTransfer for polAssoId[%s] abandoned before attempt %d/%d: "+
+					"association deleted or superseded by a newer re-evaluation",
+				polAssoId, attempt, maxAttempts)
+			return
+		}
 		rspData, n1n2Err := transfer()
 		if n1n2Err == nil &&
 			(rspData == nil || rspData.Cause != models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED) {
@@ -217,14 +227,14 @@ func pushN1N2WithRetry(
 		}
 		logger.UePolicyLog.Warnf(
 			"N1N2MessageTransfer for supi[%s] UE Policy push attempt %d/%d failed: err[%+v] cause[%v]",
-			supi, attempt, maxAttempts, n1n2Err, rspData)
+			ue.Supi, attempt, maxAttempts, n1n2Err, rspData)
 		if attempt < maxAttempts {
 			time.Sleep(backoff)
 		}
 	}
 	logger.UePolicyLog.Errorf(
 		"N1N2MessageTransfer for supi[%s] UE Policy push failed after %d attempts, giving up",
-		supi, maxAttempts)
+		ue.Supi, maxAttempts)
 }
 
 func (p *Processor) HandlePostUEPolicies(

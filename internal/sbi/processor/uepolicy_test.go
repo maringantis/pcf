@@ -222,11 +222,31 @@ func TestReevaluateAndPushUEPolicyUpdatesStateButSkipsPushWithoutGuami(t *testin
 	require.NotEmpty(t, data.UePolicy)
 }
 
+// newTestUeWithPolicyAssoc creates a UE with one UE Policy association via the real creation
+// path, for pushN1N2WithRetry tests that need a genuine (ue, polAssoId, generation) to check
+// staleness against.
+func newTestUeWithPolicyAssoc(t *testing.T, supi string) (*pcf_context.UeContext, string) {
+	t.Helper()
+	p := newTestProcessor()
+	req := models.Pcf_UEPolCtrl_PolicyAssociationRequest{
+		Supi:            supi,
+		NotificationUri: "http://amf.example.com/callback",
+		ServingPlmn:     &models.PlmnIdNid{Mcc: "001", Mnc: "01"},
+	}
+	_, locationHeader, problemDetails := p.PostUEPoliciesProcedure("", req)
+	require.Nil(t, problemDetails)
+	assolId := locationHeader[strings.LastIndex(locationHeader, "/")+1:]
+	val, ok := pcf_context.GetSelf().UePool.Load(supi)
+	require.True(t, ok)
+	return val.(*pcf_context.UeContext), assolId
+}
+
 // TestPushN1N2WithRetrySucceedsFirstTry checks transfer is called exactly once when it succeeds
 // immediately - no retry, no backoff wait.
 func TestPushN1N2WithRetrySucceedsFirstTry(t *testing.T) {
+	ue, assolId := newTestUeWithPolicyAssoc(t, "imsi-001010000000093")
 	calls := 0
-	pushN1N2WithRetry("imsi-test", 3, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+	pushN1N2WithRetry(ue, assolId, 0, 3, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
 		calls++
 		return nil, nil
 	})
@@ -236,8 +256,9 @@ func TestPushN1N2WithRetrySucceedsFirstTry(t *testing.T) {
 // TestPushN1N2WithRetrySucceedsAfterTransientFailures checks it keeps retrying past both a
 // transport error and an N1_MSG_NOT_TRANSFERRED cause, then stops as soon as one succeeds.
 func TestPushN1N2WithRetrySucceedsAfterTransientFailures(t *testing.T) {
+	ue, assolId := newTestUeWithPolicyAssoc(t, "imsi-001010000000092")
 	calls := 0
-	pushN1N2WithRetry("imsi-test", 5, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+	pushN1N2WithRetry(ue, assolId, 0, 5, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
 		calls++
 		switch calls {
 		case 1:
@@ -258,12 +279,50 @@ func TestPushN1N2WithRetrySucceedsAfterTransientFailures(t *testing.T) {
 // TestPushN1N2WithRetryGivesUpAfterMaxAttempts checks it calls transfer exactly maxAttempts
 // times when every attempt fails, then gives up rather than retrying forever.
 func TestPushN1N2WithRetryGivesUpAfterMaxAttempts(t *testing.T) {
+	ue, assolId := newTestUeWithPolicyAssoc(t, "imsi-001010000000091")
 	calls := 0
-	pushN1N2WithRetry("imsi-test", 3, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+	pushN1N2WithRetry(ue, assolId, 0, 3, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
 		calls++
 		return nil, assertError{}
 	})
 	require.Equal(t, 3, calls, "must stop after exactly maxAttempts, not loop indefinitely")
+}
+
+// TestPushN1N2WithRetryAbandonsOnDeletedAssociation checks the security-review fix: once the
+// association is deleted (e.g. by deregistration), a retry already in flight for it must not
+// call transfer again, even though maxAttempts hasn't been reached.
+func TestPushN1N2WithRetryAbandonsOnDeletedAssociation(t *testing.T) {
+	ue, assolId := newTestUeWithPolicyAssoc(t, "imsi-001010000000090")
+	calls := 0
+	pushN1N2WithRetry(ue, assolId, 0, 5, time.Millisecond, func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+		calls++
+		if calls == 1 {
+			ue.DeleteUeUEPolicyData(assolId)
+		}
+		return nil, assertError{}
+	})
+	require.Equal(t, 1, calls, "must not retry once the association has been deleted mid-attempt")
+}
+
+// TestPushN1N2WithRetryAbandonsOnSupersededGeneration checks the converse: a retry still in
+// flight for an older generation must not call transfer again once a newer re-evaluation has
+// moved the association's Generation forward.
+func TestPushN1N2WithRetryAbandonsOnSupersededGeneration(t *testing.T) {
+	ue, assolId := newTestUeWithPolicyAssoc(t, "imsi-001010000000089")
+	data := ue.GetUeUEPolicyData(assolId)
+	require.NotNil(t, data)
+	calls := 0
+	pushN1N2WithRetry(ue, assolId, data.Generation, 5, time.Millisecond,
+		func() (*models.Amf_Comm_N1N2MessageTransferRspData, error) {
+			calls++
+			if calls == 1 {
+				ue.UEPolicyMu.Lock()
+				data.Generation++
+				ue.UEPolicyMu.Unlock()
+			}
+			return nil, assertError{}
+		})
+	require.Equal(t, 1, calls, "must not retry once a newer re-evaluation has superseded this generation")
 }
 
 type assertError struct{}

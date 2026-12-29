@@ -97,8 +97,10 @@ func (s *Server) HTTPN1N2TransferFailureNotify(c *gin.Context) {
 		return
 	}
 
-	logger.CallbackLog.Warnf("N1N2 transfer failure notification: cause[%v] resourceUri[%s]",
-		notification.Cause, notification.N1n2MsgDataUri)
+	// cause and n1n2MsgDataUri come straight from the request body, unvalidated against any
+	// enum or URI grammar - %q escapes control characters so neither can forge extra log lines.
+	logger.CallbackLog.Warnf("N1N2 transfer failure notification: cause[%.64q] resourceUri[%.256q]",
+		string(notification.Cause), notification.N1n2MsgDataUri)
 	c.Status(http.StatusNoContent)
 }
 
