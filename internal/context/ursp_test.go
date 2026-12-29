@@ -69,11 +69,11 @@ func TestBuildURSPRuleMultipleRouteSelectionDescriptors(t *testing.T) {
 	rsd1Bytes, err := buildRouteSelectionDescriptor(rsd1)
 	require.NoError(t, err)
 	require.Equal(t, []byte{
-		0x00, 0x15, // length of route selection descriptor (21)
+		0x00, 0x14, // length of route selection descriptor (20)
 		0x00,       // precedence value of route selection descriptor
-		0x00, 0x12, // length of route selection descriptor contents (18)
-		0x02, 0x05, // S-NSSAI component type, S-NSSAI length field (5)
-		0x04, 0x01, 0x00, 0x00, 0x01, // length of S-NSSAI contents (4), SST=1, SD=000001
+		0x00, 0x11, // length of route selection descriptor contents (17)
+		0x02, 0x04, // S-NSSAI component type, S-NSSAI length field (4)
+		0x01, 0x00, 0x00, 0x01, // SST=1, SD=000001
 		0x04, 0x09, // DNN component type, DNN length field (9)
 		0x08, 'i', 'n', 't', 'e', 'r', 'n', 'e', 't', // APN label length (8) + "internet"
 	}, rsd1Bytes)
@@ -81,11 +81,11 @@ func TestBuildURSPRuleMultipleRouteSelectionDescriptors(t *testing.T) {
 	rsd2Bytes, err := buildRouteSelectionDescriptor(rsd2)
 	require.NoError(t, err)
 	require.Equal(t, []byte{
-		0x00, 0x19, // length of route selection descriptor (25)
+		0x00, 0x18, // length of route selection descriptor (24)
 		0x01,       // precedence value of route selection descriptor
-		0x00, 0x16, // length of route selection descriptor contents (22)
-		0x02, 0x05, // S-NSSAI component type, S-NSSAI length field (5)
-		0x04, 0x0A, 0x00, 0x00, 0x01, // length of S-NSSAI contents (4), SST=10, SD=000001
+		0x00, 0x15, // length of route selection descriptor contents (21)
+		0x02, 0x04, // S-NSSAI component type, S-NSSAI length field (4)
+		0x0A, 0x00, 0x00, 0x01, // SST=10, SD=000001
 		0x04, 0x0D, // DNN component type, DNN length field (13)
 		0x0C, 'n', 't', 'n', '-', 'b', 'a', 'c', 'k', 'h', 'a', 'u', 'l', // APN label length (12) + "ntn-backhaul"
 	}, rsd2Bytes)
@@ -144,11 +144,11 @@ func TestBuildRouteSelectionDescriptorPreferredAccessType(t *testing.T) {
 	withoutAccessType, err := buildRouteSelectionDescriptor(base)
 	require.NoError(t, err)
 	require.Equal(t, []byte{
-		0x00, 0x15, // length of route selection descriptor (21)
+		0x00, 0x14, // length of route selection descriptor (20)
 		0x00,       // precedence value of route selection descriptor
-		0x00, 0x12, // length of route selection descriptor contents (18)
-		0x02, 0x05, // S-NSSAI component type, S-NSSAI length field (5)
-		0x04, 0x01, 0x00, 0x00, 0x01, // length of S-NSSAI contents (4), SST=1, SD=000001
+		0x00, 0x11, // length of route selection descriptor contents (17)
+		0x02, 0x04, // S-NSSAI component type, S-NSSAI length field (4)
+		0x01, 0x00, 0x00, 0x01, // SST=1, SD=000001
 		0x04, 0x09, // DNN component type, DNN length field (9)
 		0x08, 'i', 'n', 't', 'e', 'r', 'n', 'e', 't', // APN label length (8) + "internet"
 	}, withoutAccessType)
@@ -158,14 +158,14 @@ func TestBuildRouteSelectionDescriptorPreferredAccessType(t *testing.T) {
 	withThreeGPP, err := buildRouteSelectionDescriptor(threeGPP)
 	require.NoError(t, err)
 	require.Equal(t, []byte{
-		0x00, 0x18, // length of route selection descriptor (24 = 21 + 3-byte component)
+		0x00, 0x16, // length of route selection descriptor (22 = 20 + 2-byte component)
 		0x00,       // precedence value of route selection descriptor
-		0x00, 0x15, // length of route selection descriptor contents (21 = 18 + 3)
-		0x02, 0x05,
-		0x04, 0x01, 0x00, 0x00, 0x01,
+		0x00, 0x13, // length of route selection descriptor contents (19 = 17 + 2)
+		0x02, 0x04,
+		0x01, 0x00, 0x00, 0x01,
 		0x04, 0x09,
 		0x08, 'i', 'n', 't', 'e', 'r', 'n', 'e', 't',
-		0x10, 0x01, 0x01, // preferred access type component type, length (1), value (3GPP access = 01)
+		0x10, 0x01, // preferred access type component type, value (3GPP access = 01, no length field)
 	}, withThreeGPP)
 
 	nonThreeGPP := base

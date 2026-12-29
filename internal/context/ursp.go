@@ -65,7 +65,8 @@ func buildRouteSelectionDescriptor(rsd RouteSelectionDescriptor) ([]byte, error)
 		if err != nil {
 			return nil, err
 		}
-		rsdContents = append(rsdContents, rsdComponentPreferredAccessType, byte(len(accessTypeRaw)))
+		// The component value is the single preferred access type octet, with no length field.
+		rsdContents = append(rsdContents, rsdComponentPreferredAccessType)
 		rsdContents = append(rsdContents, accessTypeRaw...)
 	}
 
