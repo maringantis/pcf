@@ -159,6 +159,8 @@ type UeUEPolicyData struct {
 	Guami           *models.Guami
 	ServiceName     models.Nrf_NFMgmt_ServiceName
 	RatType         models.RatType
+	// SatBackhaulCategory is the satellite backhaul category the AMF last reported, "" for none.
+	SatBackhaulCategory models.SatelliteBackhaulCategory
 	// the encoded TS 24.526 UE Policy container delivered to the UE
 	UePolicy []byte
 	// DeliveredUePolicy is the last container the UE is known to have received: the one returned
@@ -192,7 +194,9 @@ func (ue *UeContext) NewUeUEPolicyData(
 		Guami:           req.Guami,
 		ServiceName:     req.ServiceName,
 		RatType:         req.RatType,
-		PcfUe:           ue,
+
+		SatBackhaulCategory: req.SatBackhaulCategory,
+		PcfUe:               ue,
 	}
 	ue.UEPolicyData[assolId] = data
 	return data, assolId

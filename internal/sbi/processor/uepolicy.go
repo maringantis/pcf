@@ -108,11 +108,13 @@ func (p *Processor) HandleUpdatePostUEPoliciesPolAssoId(
 	// Phase 2b prototype: our URSP only varies by serving PLMN (see BuildStaticSliceSteeringURSPCommand),
 	// so only PLMN_CH warrants rebuilding it. LOC_CH/PRA_CH are acknowledged with no rule change,
 	// since the static slice-steering rule carries no location-based route selection descriptor.
-	hasPlmnCh := false
+	hasPlmnCh, hasSatCategoryChg := false, false
 	for _, trigger := range req.Triggers {
-		if trigger == models.Pcf_UEPolCtrl_RequestTrigger_PLMN_CH {
+		switch trigger {
+		case models.Pcf_UEPolCtrl_RequestTrigger_PLMN_CH:
 			hasPlmnCh = true
-			break
+		case models.Pcf_UEPolCtrl_RequestTrigger_SAT_CATEGORY_CHG:
+			hasSatCategoryChg = true
 		}
 	}
 	// Security review finding: polAssoId is derived from Supi plus a counter (see
@@ -129,6 +131,12 @@ func (p *Processor) HandleUpdatePostUEPoliciesPolAssoId(
 		ue.UEPolicyMu.Unlock()
 
 		if req.Guami != nil && storedGuami != nil && reflect.DeepEqual(*req.Guami, *storedGuami) {
+			if hasSatCategoryChg {
+				ue.UEPolicyMu.Lock()
+				data.SatBackhaulCategory = req.SatBackhaulCategory
+				ue.UEPolicyMu.Unlock()
+				hasSatCategoryChg = false
+			}
 			p.reevaluateAndPushUEPolicy(ue, data, req.PlmnId.Mcc, req.PlmnId.Mnc)
 		} else {
 			logger.UePolicyLog.Warnf(
@@ -136,8 +144,41 @@ func (p *Processor) HandleUpdatePostUEPoliciesPolAssoId(
 					"association's recorded Guami[%+v]", polAssoId, req.Guami, storedGuami)
 		}
 	}
+	if hasSatCategoryChg {
+		p.handleSatCategoryChg(ue, data, req)
+	}
 
 	c.JSON(http.StatusOK, models.Pcf_UEPolCtrl_PolicyUpdate{})
+}
+
+// handleSatCategoryChg re-evaluates the URSP for a changed satellite backhaul category, under the same Guami
+// check as a PLMN change, for the serving PLMN the AMF reports or else the one recorded at creation.
+func (p *Processor) handleSatCategoryChg(
+	ue *pcf_context.UeContext, data *pcf_context.UeUEPolicyData,
+	req models.Pcf_UEPolCtrl_PolicyAssociationUpdateRequest,
+) {
+	ue.UEPolicyMu.Lock()
+	storedGuami, plmn := data.Guami, data.ServingPlmn
+	ue.UEPolicyMu.Unlock()
+	if req.PlmnId != nil {
+		plmn = &models.PlmnIdNid{Mcc: req.PlmnId.Mcc, Mnc: req.PlmnId.Mnc}
+	}
+
+	if req.Guami == nil || storedGuami == nil || !reflect.DeepEqual(*req.Guami, *storedGuami) {
+		logger.UePolicyLog.Warnf(
+			"SAT_CATEGORY_CHG trigger for polAssoId[%s] rejected: caller's Guami[%+v] does not match the "+
+				"association's recorded Guami[%+v]", data.PolAssoId, req.Guami, storedGuami)
+		return
+	}
+	if plmn == nil || !mccPattern.MatchString(plmn.Mcc) || !mncPattern.MatchString(plmn.Mnc) {
+		logger.UePolicyLog.Warnf("SAT_CATEGORY_CHG trigger for polAssoId[%s] ignored: no valid serving PLMN",
+			data.PolAssoId)
+		return
+	}
+	ue.UEPolicyMu.Lock()
+	data.SatBackhaulCategory = req.SatBackhaulCategory
+	ue.UEPolicyMu.Unlock()
+	p.reevaluateAndPushUEPolicy(ue, data, plmn.Mcc, plmn.Mnc)
 }
 
 // reevaluateAndPushUEPolicy rebuilds the URSP for the new serving PLMN and, if the result
@@ -149,14 +190,12 @@ func (p *Processor) reevaluateAndPushUEPolicy(
 	ue *pcf_context.UeContext, data *pcf_context.UeUEPolicyData, newMcc, newMnc string,
 ) {
 	pcfSelf := p.Context()
-	rsds := []pcf_context.RouteSelectionDescriptor{
-		{SNSSAI: pcfSelf.GetNtnSliceSNSSAI(), DNN: pcfSelf.GetNtnSliceDNN()},
-	}
-	newUePolicy, err := pcf_context.BuildStaticSliceSteeringURSPCommand(
-		ntnPolicyPTI, ntnPolicyUPSC, newMcc, newMnc, rsds,
-	)
+	ue.UEPolicyMu.Lock()
+	category := data.SatBackhaulCategory
+	ue.UEPolicyMu.Unlock()
+	newUePolicy, err := p.buildUePolicy(newMcc, newMnc, category)
 	if err != nil {
-		logger.UePolicyLog.Errorf("BuildStaticSliceSteeringURSP on PLMN_CH error[%+v]", err)
+		logger.UePolicyLog.Errorf("build URSP on re-evaluation error[%+v]", err)
 		return
 	}
 
@@ -247,6 +286,20 @@ func pushN1N2WithRetry(
 	return false
 }
 
+// buildUePolicy builds the UE policy container: the rule steering all traffic to the NTN slice, preceded by the
+// rule for services deployed on a GEO satellite when the AMF reports a GEO satellite backhaul and the PCF is
+// configured with one (TS 23.501 clause 5.43.2).
+func (p *Processor) buildUePolicy(mcc, mnc string, category models.SatelliteBackhaulCategory) ([]byte, error) {
+	pcfSelf := p.Context()
+	rsds := []pcf_context.RouteSelectionDescriptor{
+		{SNSSAI: pcfSelf.GetNtnSliceSNSSAI(), DNN: pcfSelf.GetNtnSliceDNN()},
+	}
+	if geo := pcfSelf.GeoSatelliteRule; geo != nil && category == models.SatelliteBackhaulCategory_GEO {
+		return pcf_context.BuildGeoSatelliteURSPCommand(ntnPolicyPTI, ntnPolicyUPSC, mcc, mnc, *geo, rsds)
+	}
+	return pcf_context.BuildStaticSliceSteeringURSPCommand(ntnPolicyPTI, ntnPolicyUPSC, mcc, mnc, rsds)
+}
+
 func (p *Processor) HandlePostUEPolicies(
 	c *gin.Context,
 	polAssoId string,
@@ -303,12 +356,7 @@ func (p *Processor) PostUEPoliciesProcedure(polAssoId string,
 
 	uePolicy, assolId := ue.NewUeUEPolicyData(req)
 
-	rsds := []pcf_context.RouteSelectionDescriptor{
-		{SNSSAI: pcfSelf.GetNtnSliceSNSSAI(), DNN: pcfSelf.GetNtnSliceDNN()},
-	}
-	uePolicyBytes, err := pcf_context.BuildStaticSliceSteeringURSPCommand(
-		ntnPolicyPTI, ntnPolicyUPSC, req.ServingPlmn.Mcc, req.ServingPlmn.Mnc, rsds,
-	)
+	uePolicyBytes, err := p.buildUePolicy(req.ServingPlmn.Mcc, req.ServingPlmn.Mnc, req.SatBackhaulCategory)
 	if err != nil {
 		ue.DeleteUeUEPolicyData(assolId)
 		// CompareAndDelete only removes the pool entry if it is still exactly this ue pointer,

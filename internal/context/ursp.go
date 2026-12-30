@@ -2,6 +2,7 @@ package context
 
 import (
 	"encoding/binary"
+	"fmt"
 
 	"github.com/free5gc/nas/ie"
 )
@@ -10,7 +11,10 @@ import (
 const uePolicyMsgIdManageUEPolicyCommand = 0x01
 
 // TS 24.526 clause 5.2: traffic descriptor component type identifiers.
-const tdComponentMatchAll = 0x01
+const (
+	tdComponentMatchAll        = 0x01
+	tdComponentDestinationFQDN = 0x91
+)
 
 // TS 24.526 clause 5.2: route selection descriptor component type identifiers.
 const (
@@ -84,8 +88,28 @@ func buildRouteSelectionDescriptor(rsd RouteSelectionDescriptor) ([]byte, error)
 // the list's own length field. Phase 1/2a scope: no additional indications octet, no location
 // criteria or time window.
 func buildURSPRule(precedence uint8, rsds []RouteSelectionDescriptor) ([]byte, error) {
-	trafficDescriptor := []byte{tdComponentMatchAll}
+	return buildURSPRuleWithTD(precedence, []byte{tdComponentMatchAll}, rsds)
+}
 
+// buildFQDNTrafficDescriptor builds a traffic descriptor of one destination FQDN component: type, one octet
+// length, and the FQDN encoded as in clause 28.3.2.1 of TS 23.003 (TS 24.526 clause 5.2).
+func buildFQDNTrafficDescriptor(fqdn string) ([]byte, error) {
+	if fqdn == "" {
+		return nil, fmt.Errorf("destination FQDN is empty")
+	}
+	raw, err := (&ie.DNN{Value: fqdn}).MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 0xff {
+		return nil, fmt.Errorf("destination FQDN %q encodes to %d octets, at most 255", fqdn, len(raw))
+	}
+	return append([]byte{tdComponentDestinationFQDN, byte(len(raw))}, raw...), nil
+}
+
+func buildURSPRuleWithTD(
+	precedence uint8, trafficDescriptor []byte, rsds []RouteSelectionDescriptor,
+) ([]byte, error) {
 	var rsdList []byte
 	for _, rsd := range rsds {
 		encoded, err := buildRouteSelectionDescriptor(rsd)
@@ -120,7 +144,34 @@ func BuildStaticSliceSteeringURSPCommand(
 	if err != nil {
 		return nil, err
 	}
+	return buildManageUEPolicyCommand(pti, upsc, plmnMCC, plmnMNC, rule)
+}
 
+// BuildGeoSatelliteURSPCommand builds the MANAGE UE POLICY COMMAND of BuildStaticSliceSteeringURSPCommand with a
+// URSP rule added for services deployed on a GEO satellite (TS 23.501 clause 5.43.2): traffic to geo.FQDN is steered
+// to geo.SNSSAI and geo.DNN, ahead of the match-all rule steering the rest to rsds.
+func BuildGeoSatelliteURSPCommand(
+	pti uint8, upsc uint16, plmnMCC, plmnMNC string, geo GeoSatelliteRule, rsds []RouteSelectionDescriptor,
+) ([]byte, error) {
+	trafficDescriptor, err := buildFQDNTrafficDescriptor(geo.FQDN)
+	if err != nil {
+		return nil, err
+	}
+	// a lower precedence value is a higher precedence, and the rule matching all traffic comes last
+	geoRule, err := buildURSPRuleWithTD(0, trafficDescriptor,
+		[]RouteSelectionDescriptor{{SNSSAI: geo.SNSSAI, DNN: geo.DNN}})
+	if err != nil {
+		return nil, err
+	}
+	matchAllRule, err := buildURSPRule(1, rsds)
+	if err != nil {
+		return nil, err
+	}
+	return buildManageUEPolicyCommand(pti, upsc, plmnMCC, plmnMNC, append(geoRule, matchAllRule...))
+}
+
+// buildManageUEPolicyCommand wraps the URSP rules, concatenated, in a MANAGE UE POLICY COMMAND message.
+func buildManageUEPolicyCommand(pti uint8, upsc uint16, plmnMCC, plmnMNC string, rule []byte) ([]byte, error) {
 	// UE policy part (Figure D.6.2.7): length, spare(4)+type(4), contents.
 	// Length covers the type octet and the contents (TS 24.501 Annex D.6.2 NOTE 2).
 	part := binary.BigEndian.AppendUint16(nil, uint16(1+len(rule)))

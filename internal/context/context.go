@@ -32,6 +32,14 @@ const (
 	NtnSliceDefaultDnn = "ntn-backhaul"
 )
 
+// GeoSatelliteRule is the URSP rule for services deployed on a GEO satellite: traffic to FQDN is steered to
+// SNSSAI and DNN (TS 23.501 clause 5.43.2).
+type GeoSatelliteRule struct {
+	FQDN   string
+	SNSSAI ie.SNSSAI
+	DNN    string
+}
+
 type PCFContext struct {
 	NfId            string
 	Name            string
@@ -55,6 +63,8 @@ type PCFContext struct {
 	NtnSliceSst uint8
 	NtnSliceSd  string
 	NtnSliceDnn string
+	// GeoSatelliteRule is the URSP rule added for a GEO satellite backhaul, nil if not configured.
+	GeoSatelliteRule *GeoSatelliteRule
 	// UePool          map[string]*UeContext
 	UePool sync.Map
 	// Bdt Policy related
@@ -172,6 +182,12 @@ func InitPcfContext(context *PCFContext) {
 		context.NtnSliceSst = ntnSlice.Sst
 		context.NtnSliceSd = ntnSlice.Sd
 		context.NtnSliceDnn = ntnSlice.Dnn
+	}
+	context.GeoSatelliteRule = nil
+	if geo := configuration.GeoSatelliteSlice; geo != nil {
+		context.GeoSatelliteRule = &GeoSatelliteRule{
+			FQDN: geo.Fqdn, SNSSAI: ie.SNSSAI{SST: geo.Sst, SD: geo.Sd}, DNN: geo.Dnn,
+		}
 	}
 }
 

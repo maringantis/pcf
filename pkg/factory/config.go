@@ -90,6 +90,8 @@ type Configuration struct {
 	// DnnList advertises the DNNs served by this PCF. Omission keeps free5gc and internet.
 	DnnList  []string  `yaml:"dnnList,omitempty" valid:"optional"`
 	NtnSlice *NtnSlice `yaml:"ntnSlice,omitempty" valid:"optional"`
+	// GeoSatelliteSlice adds a URSP rule for UEs served through a gNB with a GEO satellite backhaul.
+	GeoSatelliteSlice *GeoSatelliteSlice `yaml:"geoSatelliteSlice,omitempty" valid:"optional"`
 	// NfHeartBeatTimer is the fallback heartbeat interval in seconds, from 1 to
 	// 3600 as the NRF accepts. The interval the NRF assigns always wins.
 	NfHeartBeatTimer int32 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
@@ -102,6 +104,16 @@ type NtnSlice struct {
 	Sst uint8  `yaml:"sst,omitempty" valid:"optional"`
 	Sd  string `yaml:"sd,omitempty" valid:"optional"`
 	Dnn string `yaml:"dnn,omitempty" valid:"optional"`
+}
+
+// GeoSatelliteSlice configures the URSP rule the PCF adds when the AMF reports a GEO satellite backhaul
+// (TS 23.501 clause 5.43.2): traffic to Fqdn is steered to the S-NSSAI Sst/Sd and the DNN, through which the SMF
+// selects the PSA UPF deployed on the satellite.
+type GeoSatelliteSlice struct {
+	Fqdn string `yaml:"fqdn" valid:"required,dns"`
+	Sst  uint8  `yaml:"sst" valid:"required"`
+	Sd   string `yaml:"sd,omitempty" valid:"optional,hexadecimal,stringlength(6|6)"`
+	Dnn  string `yaml:"dnn" valid:"required"`
 }
 
 type Logger struct {
