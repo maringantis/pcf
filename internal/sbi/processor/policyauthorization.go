@@ -462,6 +462,11 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 				trig = models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO
 			case models.Pcf_PolAuth_AfEvent_USAGE_REPORT:
 				trig = models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE
+			case models.Pcf_PolAuth_AfEvent_SAT_CATEGORY_CHG:
+				if !satBackhaulCategoryChgSupported(smPolicy.PolicyDecision.SuppFeat) {
+					continue
+				}
+				trig = models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SAT_CATEGORY_CHG
 			default:
 				logger.PolicyAuthLog.Warn("AF Event is unknown")
 				continue
@@ -550,6 +555,9 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 			appSessCtx.EvsNotif.EvNotifs = append(appSessCtx.EvsNotif.EvNotifs, afNotif)
 			appSessCtx.EvsNotif.AccessType = smPolicy.PolicyContext.AccessType
 			appSessCtx.EvsNotif.RatType = smPolicy.PolicyContext.RatType
+		}
+		if _, exist := eventSubs[models.Pcf_PolAuth_AfEvent_SAT_CATEGORY_CHG]; exist {
+			addSatBackhaulCategoryReport(appSessCtx.EvsNotif, smPolicy)
 		}
 	}
 	if aniNotSupported {
@@ -1049,6 +1057,11 @@ func (p *Processor) HandleModAppSessionContext(
 				trig = models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO
 			case models.Pcf_PolAuth_AfEvent_USAGE_REPORT:
 				trig = models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE
+			case models.Pcf_PolAuth_AfEvent_SAT_CATEGORY_CHG:
+				if !satBackhaulCategoryChgSupported(smPolicy.PolicyDecision.SuppFeat) {
+					continue
+				}
+				trig = models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SAT_CATEGORY_CHG
 			default:
 				logger.PolicyAuthLog.Warn("AF Event is unknown")
 				continue
@@ -1135,6 +1148,9 @@ func (p *Processor) HandleModAppSessionContext(
 			appSessCtx.EvsNotif.EvNotifs = append(appSessCtx.EvsNotif.EvNotifs, afNotif)
 			appSessCtx.EvsNotif.AccessType = smPolicy.PolicyContext.AccessType
 			appSessCtx.EvsNotif.RatType = smPolicy.PolicyContext.RatType
+		}
+		if _, exist := eventSubs[models.Pcf_PolAuth_AfEvent_SAT_CATEGORY_CHG]; exist {
+			addSatBackhaulCategoryReport(appSessCtx.EvsNotif, smPolicy)
 		}
 	}
 	if aniNotSupported {
@@ -1324,6 +1340,11 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 			trig = models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SUCC_RES_ALLO
 		case models.Pcf_PolAuth_AfEvent_USAGE_REPORT:
 			trig = models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE
+		case models.Pcf_PolAuth_AfEvent_SAT_CATEGORY_CHG:
+			if !satBackhaulCategoryChgSupported(smPolicy.PolicyDecision.SuppFeat) {
+				continue
+			}
+			trig = models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SAT_CATEGORY_CHG
 		default:
 			logger.PolicyAuthLog.Warn("AF Event is unknown")
 			continue
@@ -1374,6 +1395,9 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 			appSessCtx.EvsNotif.AccessType = smPolicy.PolicyContext.AccessType
 			appSessCtx.EvsNotif.RatType = smPolicy.PolicyContext.RatType
 		}
+		if _, exist := eventSubs[models.Pcf_PolAuth_AfEvent_SAT_CATEGORY_CHG]; exist {
+			addSatBackhaulCategoryReport(appSessCtx.EvsNotif, smPolicy)
+		}
 	}
 	if aniNotSupported {
 		addAniNotSupported(appSessCtx.EvsNotif)
@@ -1403,6 +1427,7 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 		resp.PlmnId = appSessCtx.EvsNotif.PlmnId
 		resp.QncReports = appSessCtx.EvsNotif.QncReports
 		resp.RatType = appSessCtx.EvsNotif.RatType
+		resp.SatBackhaulCategory = appSessCtx.EvsNotif.SatBackhaulCategory
 		resp.UsgRep = appSessCtx.EvsNotif.UsgRep
 	}
 
