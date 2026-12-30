@@ -1043,6 +1043,10 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 				smPolicyContext.SubsDefQos != nil {
 				sessRule.AuthDefQos.Var5qi = default5Qi(smPolicyContext, smPolicyDecision.SuppFeat)
 			}
+			afEventsNotification.SatBackhaulCategory = normalizeSatBackhaulCategory(request.SatBackhaulCategory)
+			afEventsNotification.EvNotifs = append(afEventsNotification.EvNotifs, models.Pcf_PolAuth_AfEventNotification{
+				Event: models.Pcf_PolAuth_AfEvent_SAT_CATEGORY_CHG,
+			})
 			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_UE_TZ_CH: // UE TimeZome Change
 			if request.UeTimeZone == "" {
@@ -1178,6 +1182,8 @@ func (p *Processor) smPolicyRelatedAppSessionNotifications(smPolicy *pcf_context
 						delete(appSession.Events, models.Pcf_PolAuth_AfEvent_ANI_REPORT)
 					case models.Pcf_PolAuth_AfEvent_PLMN_CHG:
 						sessionNotif.PlmnId = notification.PlmnId
+					case models.Pcf_PolAuth_AfEvent_SAT_CATEGORY_CHG:
+						sessionNotif.SatBackhaulCategory = notification.SatBackhaulCategory
 					case models.Pcf_PolAuth_AfEvent_QOS_NOTIF:
 						// TODO: Send Qos Notification to AF
 						// SMF notify PCF : 29.512 4.2.4.20 Notification about Service Data Flow QoS target enforcement

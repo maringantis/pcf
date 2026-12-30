@@ -5,6 +5,7 @@ import (
 
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
+	pcf_context "github.com/free5gc/pcf/internal/context"
 )
 
 // NTN slice identifiers and default 5QI for PDU sessions on that slice. These are
@@ -65,4 +66,25 @@ func default5Qi(policy *models.Pcf_SMPolCtrl_SmPolicyContextData, suppFeat strin
 // Note 17 of TS 23.501 Table 5.7.4-1 says 5QI 10 can accommodate; other categories keep the subscribed default.
 func needsNtnDefault5Qi(slice *models.Snssai, dnn string, backhaul models.SatelliteBackhaulCategory) bool {
 	return backhaul == models.SatelliteBackhaulCategory_GEO || isNtnSlice(slice, dnn)
+}
+
+// normalizeSatBackhaulCategory returns the category, with no category meaning non-satellite backhaul
+// (TS 29.512 clause 5.6.2.3).
+func normalizeSatBackhaulCategory(category models.SatelliteBackhaulCategory) models.SatelliteBackhaulCategory {
+	if category == "" {
+		return models.SatelliteBackhaulCategory_NON_SATELLITE
+	}
+	return category
+}
+
+// addSatBackhaulCategoryReport adds the current satellite backhaul category to the report that answers an AF's
+// subscription to SAT_CATEGORY_CHG. Nothing is reported unless the SMF can report the category at all.
+func addSatBackhaulCategoryReport(evs *models.Pcf_PolAuth_EventsNotification, smPolicy *pcf_context.UeSmPolicyData) {
+	if !satBackhaulCategoryChgSupported(smPolicy.PolicyDecision.SuppFeat) {
+		return
+	}
+	evs.EvNotifs = append(evs.EvNotifs, models.Pcf_PolAuth_AfEventNotification{
+		Event: models.Pcf_PolAuth_AfEvent_SAT_CATEGORY_CHG,
+	})
+	evs.SatBackhaulCategory = normalizeSatBackhaulCategory(smPolicy.PolicyContext.SatBackhaulCategory)
 }
